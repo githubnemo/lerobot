@@ -237,11 +237,22 @@ class VideoVAMConfig(PreTrainedConfig):
                 "Video-VAM rollout requires policy.feature_seed_episode_index; choose a stable non-negative "
                 "index for this collection episode"
             )
-        if getattr(rollout_config, "fps", None) != 10:
-            rollout_config.fps = 10  # type: ignore[attr-defined]
+        target_fps = (
+            float(getattr(self, "cosmos3_fps", 10.0))
+            if "cosmos3" in str(getattr(self, "backend", ""))
+            else 10.0
+        )
+        cur_fps = getattr(rollout_config, "fps", None)
+        if cur_fps is None or float(cur_fps) <= 0:
+            rollout_config.fps = target_fps  # type: ignore[attr-defined]
+        elif "cosmos3" not in str(getattr(self, "backend", "")) and float(cur_fps) != 10.0:
+            rollout_config.fps = 10.0  # type: ignore[attr-defined]
         inference = getattr(rollout_config, "inference", None)
         if getattr(inference, "type", None) == "rtc":
-            expected_hist = int(getattr(self, "history_size", 5))
+            uses_timed_ring = bool(getattr(self, "history_offsets", None)) or (
+                int(getattr(self, "history_stride", 1)) > 1
+            )
+            expected_hist = 1 if uses_timed_ring else int(getattr(self, "history_size", 5))
             if getattr(inference, "observation_history_size", None) == 1 and expected_hist != 1:
                 inference.observation_history_size = expected_hist
             if getattr(inference, "observation_history_size", None) != expected_hist:

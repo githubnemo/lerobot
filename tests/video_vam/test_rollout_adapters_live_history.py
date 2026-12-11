@@ -123,6 +123,22 @@ def test_video_vam_policy_visual_attnres_h1_and_multiscale_poses() -> None:
     assert len(pol_ms._timed_frame_history) == 0
     assert pol_ms._last_history_poses is None
 
+    # 3. validate_rollout_safety must preserve 30 Hz on Cosmos3 (NOT force 10 Hz)
+    #    and keep observation_history_size=1 when history_offsets uses the timed ring buffer
+    fake_rollout = SimpleNamespace(
+        fps=30.0,
+        inference=SimpleNamespace(
+            type="rtc",
+            observation_history_size=1,
+            queue_threshold=30,
+            rtc=SimpleNamespace(execution_horizon=10, max_guidance_weight=5.0),
+        ),
+        robot=SimpleNamespace(use_degrees=True, max_relative_target=None),
+    )
+    cfg_ms.validate_rollout_safety(fake_rollout)
+    assert fake_rollout.fps == 30.0
+    assert fake_rollout.inference.observation_history_size == 1
+
 
 def test_smolvla_policy_timed_obs_history_ring_buffer() -> None:
     cfg = SmolVLAConfig(
