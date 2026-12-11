@@ -103,6 +103,11 @@ def test_sim_rollout_without_and_with_online_expo_rl(tmp_path: Path) -> None:
             "lerobot.policies.vam.modeling_video_vam.VideoVAMPolicy._extract_context", _fake_extract_context
         ),
         patch.object(run_mod, "_ensure_cosmos3_backbone", lambda *a, **k: None),
+        patch.object(
+            run_mod.SimSO101Robot,
+            "sim_auto_reward",
+            new_callable=lambda: property(lambda self: 1.0 if self._ep_count % 2 == 1 else 0.0),
+        ),
     ):
         # 1. WITHOUT RL: standard in-process RTC rollout on simulated SO-101
         rc_no_rl = run_mod.main(

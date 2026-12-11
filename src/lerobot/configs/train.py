@@ -158,6 +158,8 @@ class TrainPipelineConfig(HubMixin):
     # when appropriate, or set it to `null` to use Python's platform default.
     dataloader_multiprocessing_context: str | None = "spawn"
     steps: int = 100_000
+    # Optional wall-clock training budget in seconds (triggers clean final eval & checkpoint save).
+    max_train_seconds: float | None = None
     # Run policy in the simulation environment every N steps to measure reward/success (0 = disabled).
     env_eval_freq: int = 20_000
     log_freq: int = 200  # 0 or negative disables periodic logging

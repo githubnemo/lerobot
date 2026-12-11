@@ -170,6 +170,100 @@ class DatasetReader(BaseDatasetReader):
 
         self._depth_encoder_configs = depth_encoder_configs(meta)
         self._image_depth_units = image_depth_units(meta)
+        self._ram_video_cache: dict[tuple[str, str], tuple[torch.Tensor, list[float], float]] | None = None
+
+    def preload_videos_to_ram(self, max_ram_gb: float = 32.0) -> int:
+        """Sequentially decode all selected MP4 video files once into shared uint8 CPU RAM.
+
+        Eliminates per-batch random-access MP4 keyframe seeking (often >50% of training step time).
+        Returns the number of frames cached in RAM.
+        """
+        import logging
+        import time
+
+        if not self._meta.video_keys:
+            return 0
+        ep_list = self.episodes if self.episodes is not None else list(range(self._meta.total_episodes))
+        if not ep_list:
+            return 0
+
+        # Estimate RAM footprint before decoding
+        est_bytes = 0
+        vid_files: dict[tuple[str, str], Path] = {}
+        for vid_key in self._meta.video_keys:
+            if vid_key in self._meta.depth_keys:
+                continue
+            feat_shape = self._meta.features.get(vid_key, {}).get("shape")
+            frame_bytes = (
+                int(feat_shape[0] * feat_shape[1] * feat_shape[2])
+                if feat_shape and len(feat_shape) == 3
+                else 3 * 480 * 640
+            )
+            for ep_idx in ep_list:
+                vp = self.root / self._meta.get_video_file_path(ep_idx, vid_key)
+                vid_files[(vid_key, str(vp))] = vp
+                ep_len = int(self._meta.episodes[ep_idx]["length"])
+                est_bytes += ep_len * frame_bytes
+        est_gb = est_bytes / (1024**3)
+        if est_gb > max_ram_gb:
+            logging.warning(
+                "Skipping RAM video preload: estimated %.2f GB exceeds cap %.2f GB", est_gb, max_ram_gb
+            )
+            return 0
+
+        import av
+        import numpy as np
+
+        t0 = time.perf_counter()
+        cache: dict[tuple[str, str], tuple[torch.Tensor, list[float], float]] = {}
+        total_frames = 0
+        for (vid_key, vp_str), vp in vid_files.items():
+            if not vp.is_file():
+                continue
+            frames_np: list[np.ndarray] = []
+            ts_list: list[float] = []
+            with av.open(str(vp)) as container:
+                stream = container.streams.video[0]
+                stream.thread_type = "AUTO"
+                tb = float(stream.time_base) if stream.time_base is not None else 1.0 / float(self._meta.fps)
+                fps_val = (
+                    float(stream.average_rate) if stream.average_rate is not None else float(self._meta.fps)
+                )
+                for frame in container.decode(stream):
+                    # Transpose per-frame to [3, H, W] so final torch.empty copy needs zero 2x peak RAM
+                    arr = np.ascontiguousarray(frame.to_ndarray(format="rgb24").transpose(2, 0, 1))
+                    frames_np.append(arr)
+                    pts = float(frame.pts * tb) if frame.pts is not None else (len(ts_list) / fps_val)
+                    ts_list.append(pts)
+            if not frames_np:
+                continue
+            n_f = len(frames_np)
+            c, h, w = frames_np[0].shape
+            stacked = torch.empty((n_f, c, h, w), dtype=torch.uint8)
+            for idx_f, arr in enumerate(frames_np):
+                stacked[idx_f].copy_(torch.from_numpy(arr))
+            frames_np.clear()
+            stacked.share_memory_()
+            cache[(vid_key, vp_str)] = (stacked, ts_list, fps_val)
+            total_frames += int(stacked.shape[0])
+
+        self._ram_video_cache = cache
+        actual_gb = sum(t.numel() for t, _, _ in cache.values()) / (1024**3)
+        logging.info(
+            "[DatasetReader] Preloaded %d video frames (%.2f GB uint8 shared RAM) across %d MP4 files in %.2fs",
+            total_frames,
+            actual_gb,
+            len(cache),
+            time.perf_counter() - t0,
+        )
+        return total_frames
+
+    def _maybe_preload_ram(self) -> None:
+        import os
+
+        if self._ram_video_cache is None and os.environ.get("LEROBOT_PRELOAD_RAM", "0") == "1":
+            cap_gb = float(os.environ.get("LEROBOT_PRELOAD_RAM_GB", "32.0"))
+            self.preload_videos_to_ram(max_ram_gb=cap_gb)
 
     def try_load(self) -> bool:
         """Attempt to load from local cache. Returns True if data is sufficient."""
@@ -182,6 +276,7 @@ class DatasetReader(BaseDatasetReader):
             self.hf_dataset = None
             return False
         self._build_index_mapping()
+        self._maybe_preload_ram()
         return True
 
     def load_and_activate(self) -> datasets.Dataset:
@@ -191,6 +286,7 @@ class DatasetReader(BaseDatasetReader):
         """
         self.hf_dataset = self._load_hf_dataset()
         self._build_index_mapping()
+        self._maybe_preload_ram()
         return self.hf_dataset
 
     def _build_index_mapping(self) -> None:
@@ -436,6 +532,28 @@ class DatasetReader(BaseDatasetReader):
         def _decode_single(vid_key: str, query_ts: list[float]) -> tuple[str, torch.Tensor]:
             shifted_query_ts = shift_timestamps(query_ts, ep[f"videos/{vid_key}/from_timestamp"])
             video_path = self.root / self._meta.get_video_file_path(ep_idx, vid_key)
+            if self._ram_video_cache is not None:
+                entry = self._ram_video_cache.get((vid_key, str(video_path)))
+                if entry is not None:
+                    import bisect
+
+                    vid_frames, ts_list, _fps_val = entry
+                    n_f = vid_frames.shape[0]
+                    f_idxs: list[int] = []
+                    for qt in shifted_query_ts:
+                        pos = bisect.bisect_left(ts_list, qt)
+                        if pos <= 0:
+                            f_idxs.append(0)
+                        elif pos >= n_f:
+                            f_idxs.append(n_f - 1)
+                        else:
+                            f_idxs.append(
+                                pos if abs(ts_list[pos] - qt) < abs(qt - ts_list[pos - 1]) else pos - 1
+                            )
+                    frames = vid_frames[f_idxs]
+                    if not self._return_uint8:
+                        frames = frames.to(torch.float32) / 255.0
+                    return vid_key, frames.squeeze(0)
             frames = decode_video_frames(
                 video_path,
                 shifted_query_ts,

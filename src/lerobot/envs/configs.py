@@ -625,13 +625,12 @@ class LiberoPlusEnvConfig(LiberoEnvConfig):
     is_libero_plus: bool = True
 
 
-@EnvConfig.register_subclass("so101_cube_box")
 @dataclass
-class SO101CubeBoxEnvConfig(EnvConfig):
-    """MuJoCo digital-twin environment for SO-101 wrist-only 'Cube to Cardboard Box' task."""
+class SO101BaseEnvConfig(EnvConfig):
+    """Shared config base for SO-101 MuJoCo wrist-camera environments."""
 
-    task: str | None = "so101_cube_box"
-    task_instruction: str = "Grab the purple cube and put it into the cardboard box, ignore the other objects"
+    task: str | None = None
+    task_instruction: str = ""
     fps: int = 30
     episode_length: int = 600
     obs_type: str = "pixels_agent_pos"
@@ -640,6 +639,8 @@ class SO101CubeBoxEnvConfig(EnvConfig):
     render_mode: str = "rgb_array"
     randomize: bool = False
     reward_mode: str = "dense"
+    realism: str = "clean"
+    record_all_telemetry: bool = False
     features: dict[str, PolicyFeature] = field(
         default_factory=lambda: {
             ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(6,)),
@@ -655,15 +656,50 @@ class SO101CubeBoxEnvConfig(EnvConfig):
     )
 
     def __post_init__(self) -> None:
+        state_dim = 48 if self.record_all_telemetry else 6
         if self.obs_type == "pixels":
             self.features["front"] = PolicyFeature(
                 type=FeatureType.VISUAL, shape=(self.observation_height, self.observation_width, 3)
             )
         elif self.obs_type == "pixels_agent_pos":
-            self.features["agent_pos"] = PolicyFeature(type=FeatureType.STATE, shape=(6,))
+            self.features["agent_pos"] = PolicyFeature(type=FeatureType.STATE, shape=(state_dim,))
             self.features["pixels/front"] = PolicyFeature(
                 type=FeatureType.VISUAL, shape=(self.observation_height, self.observation_width, 3)
             )
+
+    @property
+    def gym_kwargs(self) -> dict:
+        default_task_key = self.type
+        return {
+            "obs_type": self.obs_type,
+            "render_mode": self.render_mode,
+            "observation_width": self.observation_width,
+            "observation_height": self.observation_height,
+            "max_episode_steps": self.episode_length,
+            "randomize": self.randomize,
+            "reward_mode": self.reward_mode,
+            "realism": self.realism,
+            "record_all_telemetry": self.record_all_telemetry,
+            "task_instruction": (
+                self.task_instruction if self.task in (None, default_task_key) else self.task
+            ),
+        }
+
+    def sim_settings(self) -> dict[str, Any]:
+        from lerobot.envs.so101_base import SO101_JOINT_NAMES, SO101_TELEMETRY_FEATURE_NAMES
+
+        act_joints = tuple(f"{j}.pos" for j in SO101_JOINT_NAMES)
+        obs_joints = SO101_TELEMETRY_FEATURE_NAMES if self.record_all_telemetry else act_joints
+        return {**_gym_settings(self, "position", act_joints, obs_joints), "robot_type": "so101_follower"}
+
+
+@EnvConfig.register_subclass("so101_cube_box")
+@dataclass
+class SO101CubeBoxEnvConfig(SO101BaseEnvConfig):
+    """MuJoCo digital-twin environment for SO-101 wrist-only 'Cube to Cardboard Box' task."""
+
+    task: str | None = "so101_cube_box"
+    task_instruction: str = "Grab the purple cube and put it into the cardboard box, ignore the other objects"
 
     @property
     def package_name(self) -> str:
@@ -673,31 +709,27 @@ class SO101CubeBoxEnvConfig(EnvConfig):
     def gym_id(self) -> str:
         return "lerobot/SO101CubeBox-v0"
 
-    @property
-    def gym_kwargs(self) -> dict:
-        return {
-            "obs_type": self.obs_type,
-            "render_mode": self.render_mode,
-            "observation_width": self.observation_width,
-            "observation_height": self.observation_height,
-            "max_episode_steps": self.episode_length,
-            "randomize": self.randomize,
-            "reward_mode": self.reward_mode,
-            "task_instruction": (
-                self.task_instruction if self.task in (None, "so101_cube_box") else self.task
-            ),
-        }
 
-    def sim_settings(self) -> dict[str, Any]:
-        joints = (
-            "shoulder_pan.pos",
-            "shoulder_lift.pos",
-            "elbow_flex.pos",
-            "wrist_flex.pos",
-            "wrist_roll.pos",
-            "gripper.pos",
+@EnvConfig.register_subclass("so101_stack_cubes")
+@dataclass
+class SO101StackCubesEnvConfig(SO101BaseEnvConfig):
+    """MuJoCo environment for SO-101 wrist-only Two-Cube Stacking task."""
+
+    task: str | None = "so101_stack_cubes"
+    task_instruction: str = "Pick up the purple cube and stack it on top of the other purple cube"
+    reward_mode: str = "sparse"
+
+    @property
+    def package_name(self) -> str:
+        return "lerobot.envs.so101_stack_cubes"
+
+    @property
+    def gym_id(self) -> str:
+        return (
+            "lerobot/SO101StackCubesSparse-v0"
+            if self.reward_mode == "sparse"
+            else "lerobot/SO101StackCubes-v0"
         )
-        return {**_gym_settings(self, "position", joints, joints), "robot_type": "so101_follower"}
 
 
 @EnvConfig.register_subclass("robocerebra")
@@ -711,6 +743,7 @@ class RoboCerebraEnvConfig(LiberoEnvConfig):
     camera_name_mapping: dict[str, str] | None = field(
         default_factory=lambda: {"agentview_image": "image", "robot0_eye_in_hand_image": "wrist_image"}
     )
+
 
 @EnvConfig.register_subclass("robotwin")
 @dataclass

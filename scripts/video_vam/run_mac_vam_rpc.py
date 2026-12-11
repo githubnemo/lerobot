@@ -889,7 +889,8 @@ class SimSO101Robot:
         if self._env is not None:
             obs, _ = self._env.reset(seed=self._ep_count)
             self._state = [float(x) for x in obs["agent_pos"][:6]]
-            self._frame = obs["pixels"]
+            px = obs["pixels"]
+            self._frame = px["front"] if isinstance(px, dict) else px
         else:
             import numpy as np
 
@@ -909,7 +910,8 @@ class SimSO101Robot:
         if self._env is not None:
             obs, reward, _terminated, _truncated, info = self._env.step(np.asarray(target, dtype=np.float32))
             self._state = [float(x) for x in obs["agent_pos"][:6]]
-            self._frame = obs["pixels"]
+            px = obs["pixels"]
+            self._frame = px["front"] if isinstance(px, dict) else px
             if float(reward) >= 0.5 or bool(info.get("is_success", False)):
                 self._episode_success = True
         else:

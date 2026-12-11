@@ -256,11 +256,14 @@ def cmd_create_volume(args: argparse.Namespace) -> int:
 
 
 def cmd_up(args: argparse.Namespace) -> int:
-    if args.dry_run:
-        vol = {"id": f"<reuse-or-create:{args.volume}>", "dataCenterId": args.datacenter}
-    else:
-        vol = ensure_network_volume(args.volume, args.volume_size, args.datacenter)
-    dc_id = vol["dataCenterId"]
+    vol: dict[str, Any] | None = None
+    dc_id: str | None = None
+    if not args.no_volume:
+        if args.dry_run:
+            vol = {"id": f"<reuse-or-create:{args.volume}>", "dataCenterId": args.datacenter}
+        else:
+            vol = ensure_network_volume(args.volume, args.volume_size, args.datacenter)
+        dc_id = vol["dataCenterId"]
 
     env_list = [
         {"key": "VAM_CACHE_DIR", "value": "/workspace/.cache/video-vam"},
@@ -287,19 +290,24 @@ def cmd_up(args: argparse.Namespace) -> int:
         )
 
     pod_input: dict[str, Any] = {
-        "cloudType": "SECURE",
+        "cloudType": args.cloud,
         "gpuCount": 1,
         "gpuTypeId": args.gpu,
         "name": args.name,
         "imageName": args.image,
         "containerDiskInGb": int(args.container_disk),
-        "networkVolumeId": vol["id"],
         "volumeMountPath": "/workspace",
-        "dataCenterId": dc_id,
         "ports": "22/tcp,8765/tcp,8888/http",
         "startSsh": True,
         "env": env_list,
     }
+    if vol is not None:
+        pod_input["networkVolumeId"] = vol["id"]
+        pod_input["dataCenterId"] = dc_id
+    else:
+        pod_input["volumeInGb"] = int(args.volume_size)
+        if args.datacenter and args.datacenter.upper() != "ANY":
+            pod_input["dataCenterId"] = args.datacenter
 
     if args.dry_run:
         redacted = {
@@ -417,6 +425,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_up.add_argument("--volume-size", type=int, default=DEFAULT_VOLUME_SIZE_GB)
     p_up.add_argument("--container-disk", type=int, default=DEFAULT_CONTAINER_DISK_GB)
     p_up.add_argument("--datacenter", default=DEFAULT_DATACENTER)
+    p_up.add_argument("--cloud", choices=("SECURE", "COMMUNITY", "ALL"), default="SECURE")
+    p_up.add_argument(
+        "--no-volume", action="store_true", help="Use local pod volume instead of a Network Volume."
+    )
     p_up.add_argument("--ssh-pubkey", type=Path, default=None)
     p_up.add_argument("--wait-seconds", type=int, default=180)
     p_up.add_argument("--dry-run", action="store_true")

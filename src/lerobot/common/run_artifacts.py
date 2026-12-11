@@ -90,7 +90,7 @@ def save_weights_artifact(
             state, str(temporary), metadata={"role": role, "optimizer_step": str(step), "resumable": "false"}
         ),
     )
-    manifest["checkpoints"][role] = {
+    manifest.setdefault("checkpoints", {})[role] = {
         "path": path.name,
         "sha256": sha256_file(path),
         "optimizer_step": step,

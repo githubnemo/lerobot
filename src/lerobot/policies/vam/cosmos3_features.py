@@ -129,6 +129,60 @@ if _TRITON_AVAILABLE:
         tl.store(OUT_ptr + out_idx + offs_c, y, mask=mask_c)
 
 
+_WAN_RMSNORM_CUSTOM_OP_REGISTERED = False
+if _TRITON_AVAILABLE and hasattr(torch.library, "custom_op"):
+
+    @torch.library.custom_op("vam::wan_rmsnorm_nhwc", mutates_args=())
+    def _wan_rmsnorm_nhwc_op(
+        x: Tensor,
+        gamma: Tensor,
+        scale: float,
+        apply_silu: bool,
+        pad_t: int,
+    ) -> Tensor:
+        if not x.is_contiguous(memory_format=torch.channels_last_3d):
+            x = x.contiguous(memory_format=torch.channels_last_3d)
+        B, C, T, H, W = x.shape
+        HW = H * W
+        T_out = T + pad_t
+        out = torch.empty(
+            (B, C, T_out, H, W), device=x.device, dtype=x.dtype, memory_format=torch.channels_last_3d
+        )
+        if pad_t > 0:
+            out[:, :, :pad_t, :, :].zero_()
+        BLOCK_C = triton.next_power_of_2(C)
+        _wan_rmsnorm_nhwc_kernel[(HW, B * T)](
+            x,
+            gamma,
+            out,
+            C=C,
+            T_in=T,
+            T_out=T_out,
+            HW=HW,
+            PAD_T=pad_t,
+            SCALE=float(scale),
+            APPLY_SILU=apply_silu,
+            BLOCK_C=BLOCK_C,
+            num_warps=4,
+        )
+        return out
+
+    @_wan_rmsnorm_nhwc_op.register_fake
+    def _wan_rmsnorm_nhwc_fake(
+        x: Tensor,
+        gamma: Tensor,
+        scale: float,
+        apply_silu: bool,
+        pad_t: int,
+    ) -> Tensor:
+        B, C, T, H, W = x.shape
+        return torch.empty(
+            (B, C, T + pad_t, H, W), device=x.device, dtype=x.dtype, memory_format=torch.channels_last_3d
+        )
+
+    _WAN_RMSNORM_CUSTOM_OP_REGISTERED = True
+
+
 def triton_wan_rmsnorm_nhwc(
     x: Tensor,
     norm_mod: nn.Module,
@@ -145,6 +199,10 @@ def triton_wan_rmsnorm_nhwc(
         return out
     if x.ndim == 4:
         return triton_wan_rmsnorm_nhwc(x.unsqueeze(2), norm_mod, apply_silu=apply_silu, pad_t=0).squeeze(2)
+    if _WAN_RMSNORM_CUSTOM_OP_REGISTERED:
+        return torch.ops.vam.wan_rmsnorm_nhwc(
+            x, norm_mod.gamma, float(norm_mod.scale), bool(apply_silu), int(pad_t)
+        )
     if not x.is_contiguous(memory_format=torch.channels_last_3d):
         x = x.contiguous(memory_format=torch.channels_last_3d)
     B, C, T, H, W = x.shape
@@ -236,26 +294,26 @@ def optimize_wan_vae_encoder(vae: AutoencoderKLWan) -> None:
     def _fast_avgdown_forward(self, x: Tensor) -> Tensor:
         if self.factor_t == 1 and self.factor_s == 1 and self.in_channels == self.out_channels:
             return x
-        x_c = x.contiguous()
-        pad_t = (self.factor_t - x_c.shape[2] % self.factor_t) % self.factor_t
+        if not x.is_contiguous(memory_format=torch.channels_last_3d):
+            x = x.contiguous(memory_format=torch.channels_last_3d)
+        # Zero-copy NDHWC view: [B, C, T, H, W] (channels_last_3d) -> contiguous [B, T, H, W, C]
+        x_nhwc = x.permute(0, 2, 3, 4, 1)
+        pad_t = (self.factor_t - x_nhwc.shape[1] % self.factor_t) % self.factor_t
         if pad_t > 0:
-            x_c = F.pad(x_c, (0, 0, 0, 0, pad_t, 0))
-        B, C, T, H, W = x_c.shape
-        x_c = x_c.view(
-            B,
-            C,
-            T // self.factor_t,
-            self.factor_t,
-            H // self.factor_s,
-            self.factor_s,
-            W // self.factor_s,
-            self.factor_s,
+            x_nhwc = F.pad(x_nhwc, (0, 0, 0, 0, 0, 0, pad_t, 0))
+        B, T, H, W, C = x_nhwc.shape
+        t_out = T // self.factor_t
+        h_out = H // self.factor_s
+        w_out = W // self.factor_s
+        x_view = x_nhwc.view(B, t_out, self.factor_t, h_out, self.factor_s, w_out, self.factor_s, C)
+        if self.out_channels == C and self.group_size == self.factor_t * self.factor_s * self.factor_s:
+            # Pure spatio-temporal average pooling in NDHWC: zero layout round-trips or copies!
+            return x_view.mean(dim=(2, 4, 6)).permute(0, 4, 1, 2, 3)
+        # Channel-expanding AvgDown3D: keep output directly in NDHWC (channels_last_3d)
+        x_grp = x_view.permute(0, 1, 3, 5, 7, 2, 4, 6).reshape(
+            B, t_out, h_out, w_out, self.out_channels, self.group_size
         )
-        x_c = x_c.permute(0, 1, 3, 5, 7, 2, 4, 6).contiguous()
-        x_c = x_c.view(
-            B, self.out_channels, self.group_size, T // self.factor_t, H // self.factor_s, W // self.factor_s
-        )
-        return x_c.mean(dim=2).contiguous(memory_format=torch.channels_last_3d)
+        return x_grp.mean(dim=-1).permute(0, 4, 1, 2, 3)
 
     def _fast_resdown_forward(
         self, x: Tensor, feat_cache: Any = None, feat_idx: list[int] | None = None
@@ -338,9 +396,12 @@ def fused_rmsnorm_rope(
     needs_grad = torch.is_grad_enabled() and (
         x.requires_grad or (norm_weight is not None and norm_weight.requires_grad)
     )
+    from .triton_kernels import triton_available
+
     if (
         not needs_grad
         and _TRITON_AVAILABLE
+        and triton_available()
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and norm_weight is not None
@@ -475,23 +536,29 @@ def encode_cosmos3_video(
             x = x.unsqueeze(2)
         x = x.mul(2.0 / 255.0).sub_(1.0)
     else:
-        if not torch.isfinite(rgb_frames).all():
-            raise ValueError("RGB must be finite")
-        if rgb_frames.min() < 0 or rgb_frames.max() > 1:
-            raise ValueError("Floating RGB must be [0,1]; retain uint8 for [0,255] input")
+        if os.environ.get("VAM_DEBUG_VAE_SYNC", "0") == "1":
+            if not torch.isfinite(rgb_frames).all():
+                raise ValueError("RGB must be finite")
+            if rgb_frames.min() < 0 or rgb_frames.max() > 1:
+                raise ValueError("Floating RGB must be [0,1]; retain uint8 for [0,255] input")
         x = rgb_frames.to(dtype=target_dtype, device=target_device)
         if x.ndim == 4:
             x = x.unsqueeze(2)
-        if x.max() > 1.0:
-            x = (x / 255.0) * 2.0 - 1.0
-        elif x.min() >= 0.0:
-            x = (x * 2.0) - 1.0
+        x = x.mul(2.0).sub_(1.0)
+
+    # Wan 2.1 Causal VAE uses 4x temporal compression (two stride-2 k=3 temporal downsamplers),
+    # requiring T = 1 + 4k (e.g. T=1, 5, 9, 13). For intermediate history lengths like T=3,
+    # causally left-pad with copies of the oldest frame so T satisfies 1 + 4k without leakage.
+    t_frames = int(x.shape[2])
+    if t_frames > 1 and (t_frames - 1) % 4 != 0:
+        pad_t = 4 - ((t_frames - 1) % 4)
+        x = torch.cat([x[:, :, :1].expand(-1, -1, pad_t, -1, -1), x], dim=2).contiguous()
 
     with torch.no_grad():
         if (
             getattr(vae, "_fast_single_pass_enabled", False)
             and sample_mode == "argmax"
-            and x.shape[2] <= 5
+            and (x.shape[2] == 1 or (x.shape[2] - 1) % 4 == 0)
             and not getattr(vae, "use_tiling", False)
         ):
             from diffusers.models.autoencoders.autoencoder_kl_wan import patchify
@@ -1068,6 +1135,8 @@ class Cosmos3FeatureExtractor(BaseVAMExtractor):
             )
             if not (config.trainable_lora and config.lora_pathway in ("dual", "und_only")):
                 self._precompute_and_prune_und_pathway()
+            if not config.trainable_lora:
+                self._fuse_gen_qkv_for_inference()
             if embed_tokens_cpu is not None:
                 self.transformer.embed_tokens = embed_tokens_cpu.to(device="cpu", dtype=self._torch_dtype)
 
@@ -1408,6 +1477,49 @@ class Cosmos3FeatureExtractor(BaseVAMExtractor):
         if pruned_lora:
             self.transformer._pruned_lora_state_dict = pruned_lora
 
+    @torch.no_grad()
+    def _fuse_gen_qkv_for_inference(self) -> int:
+        """Fuse add_q_proj / add_k_proj / add_v_proj into one GEMM per layer for frozen inference."""
+        if not hasattr(self.transformer, "layers"):
+            return 0
+        fused = 0
+        for blk in self.transformer.layers:
+            attn = getattr(blk, "self_attn", None)
+            if attn is None or hasattr(attn, "_fused_add_qkv"):
+                continue
+            q_p = getattr(attn, "add_q_proj", None)
+            k_p = getattr(attn, "add_k_proj", None)
+            v_p = getattr(attn, "add_v_proj", None)
+            if (
+                type(q_p) is nn.Linear
+                and type(k_p) is nn.Linear
+                and type(v_p) is nn.Linear
+                and q_p.bias is None
+                and k_p.bias is None
+                and v_p.bias is None
+                and q_p.weight.dtype == k_p.weight.dtype == v_p.weight.dtype
+                and q_p.weight.device == k_p.weight.device == v_p.weight.device
+            ):
+                q_dim = q_p.weight.shape[0]
+                k_dim = k_p.weight.shape[0]
+                v_dim = v_p.weight.shape[0]
+                qkv = nn.Linear(
+                    q_p.in_features,
+                    q_dim + k_dim + v_dim,
+                    bias=False,
+                    device=q_p.weight.device,
+                    dtype=q_p.weight.dtype,
+                )
+                qkv.weight.copy_(torch.cat([q_p.weight, k_p.weight, v_p.weight], dim=0))
+                qkv.requires_grad_(False)
+                attn._fused_add_qkv = qkv
+                attn._fused_qkv_splits = (q_dim, k_dim, v_dim)
+                attn.add_q_proj = None
+                attn.add_k_proj = None
+                attn.add_v_proj = None
+                fused += 1
+        return fused
+
     def _get_gen_rotary(
         self, num_text_tokens: int, grid_shape: tuple[int, int, int]
     ) -> tuple[Tensor, Tensor]:
@@ -1451,6 +1563,9 @@ class Cosmos3FeatureExtractor(BaseVAMExtractor):
     def compile_transformer(self, mode: str = "default") -> None:
         """Compile targeted transformer layers with PyTorch Inductor kernel fusion."""
         if self.device.type != "cuda":
+            return
+        # Fast batched gen_only path compiles the entire 20-layer stack lazily in forward_transformer_blocks.
+        if self._supports_fast_batched_gen():
             return
         max_block = max(lyr - 1 for lyr in self.config.hidden_layers)
         for i in range(max_block + 1):
@@ -1524,36 +1639,135 @@ class Cosmos3FeatureExtractor(BaseVAMExtractor):
             keep_grad = torch.is_grad_enabled()
             use_ckpt = bool(self.config.gradient_checkpointing and keep_grad)
 
-            def _gen_block_forward(
+            from .triton_kernels import triton_fused_add_rms_norm, triton_prefix_causal_flash_attn
+
+            use_triton_norm = g.is_cuda and os.environ.get("LEROBOT_TRITON_KERNELS", "1") != "0"
+            use_triton_fa = g.is_cuda and os.environ.get("LEROBOT_COSMOS3_TRITON_FA", "1") != "0"
+
+            def _gen_attn_and_mlp(
+                blk: nn.Module,
+                g_norm: Tensor,
+                g_res_in: Tensor,
+                k_u_g: Tensor,
+                v_u_g: Tensor,
+                cos_t: Tensor,
+                sin_t: Tensor,
+            ) -> tuple[Tensor, Tensor]:
+                b_loc = g_norm.shape[0]
+                attn = blk.self_attn
+                fused_qkv = getattr(attn, "_fused_add_qkv", None)
+                if fused_qkv is not None:
+                    q_dim, k_dim, v_dim = attn._fused_qkv_splits
+                    qkv_out = fused_qkv(g_norm)
+                    q_raw, k_raw, v_g = qkv_out.split((q_dim, k_dim, v_dim), dim=-1)
+                    q_raw = q_raw.view(b_loc, -1, attn.num_attention_heads, attn.head_dim)
+                    k_raw = k_raw.view(b_loc, -1, attn.num_key_value_heads, attn.head_dim)
+                    v_g = v_g.view(b_loc, -1, attn.num_key_value_heads, attn.head_dim)
+                else:
+                    q_raw = attn.add_q_proj(g_norm).view(b_loc, -1, attn.num_attention_heads, attn.head_dim)
+                    k_raw = attn.add_k_proj(g_norm).view(b_loc, -1, attn.num_key_value_heads, attn.head_dim)
+                    v_g = attn.add_v_proj(g_norm).view(b_loc, -1, attn.num_key_value_heads, attn.head_dim)
+                q_g = fused_rmsnorm_rope(q_raw, attn.norm_added_q, cos_t, sin_t)
+                k_g = fused_rmsnorm_rope(k_raw, attn.norm_added_k, cos_t, sin_t)
+                all_k = torch.cat([k_u_g.expand(b_loc, -1, -1, -1), k_g], dim=1)
+                all_v = torch.cat([v_u_g.expand(b_loc, -1, -1, -1), v_g], dim=1)
+                if use_triton_fa:
+                    f_out = triton_prefix_causal_flash_attn(q_g, all_k, all_v, prefix_len=-1).flatten(-2, -1)
+                else:
+                    f_out = dispatch_attention_fn(
+                        q_g, all_k, all_v, is_causal=False, enable_gqa=True
+                    ).flatten(-2, -1)
+                o_g = attn.to_add_out(f_out)
+                post_ln = blk.post_attention_layernorm_moe_gen
+                if use_triton_norm and hasattr(post_ln, "weight") and post_ln.weight is not None:
+                    eps = float(getattr(post_ln, "eps", getattr(post_ln, "variance_epsilon", 1e-6)))
+                    mlp_in, res_g = triton_fused_add_rms_norm(o_g, g_res_in, post_ln.weight, eps)
+                else:
+                    res_g = g_res_in + o_g
+                    mlp_in = post_ln(res_g)
+                return blk.mlp_moe_gen(mlp_in), res_g
+
+            def _run_gen_block(
                 blk: nn.Module,
                 g_in: Tensor,
                 k_u_g: Tensor,
                 v_u_g: Tensor,
+                cos_t: Tensor,
+                sin_t: Tensor,
             ) -> Tensor:
                 g_norm = blk.input_layernorm_moe_gen(g_in)
-                attn = blk.self_attn
-                q_raw = attn.add_q_proj(g_norm).view(b_cur, -1, attn.num_attention_heads, attn.head_dim)
-                k_raw = attn.add_k_proj(g_norm).view(b_cur, -1, attn.num_key_value_heads, attn.head_dim)
-                v_g = attn.add_v_proj(g_norm).view(b_cur, -1, attn.num_key_value_heads, attn.head_dim)
-                q_g = fused_rmsnorm_rope(q_raw, attn.norm_added_q, cos_g, sin_g)
-                k_g = fused_rmsnorm_rope(k_raw, attn.norm_added_k, cos_g, sin_g)
-                all_k = torch.cat([k_u_g.expand(b_cur, -1, -1, -1), k_g], dim=1)
-                all_v = torch.cat([v_u_g.expand(b_cur, -1, -1, -1), v_g], dim=1)
-                f_out = dispatch_attention_fn(q_g, all_k, all_v, is_causal=False, enable_gqa=True).flatten(
-                    -2, -1
-                )
-                res_g = g_in + attn.to_add_out(f_out)
-                return res_g + blk.mlp_moe_gen(blk.post_attention_layernorm_moe_gen(res_g))
+                mlp_out, res_g = _gen_attn_and_mlp(blk, g_norm, g_in, k_u_g, v_u_g, cos_t, sin_t)
+                return res_g + mlp_out
+
+            def _run_gen_stack_fused(
+                layers_list: list[nn.Module],
+                g_start: Tensor,
+                cos_t: Tensor,
+                sin_t: Tensor,
+                uk_tuple: tuple[Tensor, ...],
+                uv_tuple: tuple[Tensor, ...],
+            ) -> Tensor:
+                h = g_start
+                pending_mlp: Tensor | None = None
+                for i, blk in enumerate(layers_list):
+                    in_ln = blk.input_layernorm_moe_gen
+                    if (
+                        pending_mlp is not None
+                        and use_triton_norm
+                        and hasattr(in_ln, "weight")
+                        and in_ln.weight is not None
+                    ):
+                        eps = float(getattr(in_ln, "eps", getattr(in_ln, "variance_epsilon", 1e-6)))
+                        g_norm, h = triton_fused_add_rms_norm(pending_mlp, h, in_ln.weight, eps)
+                    else:
+                        if pending_mlp is not None:
+                            h = h + pending_mlp
+                        g_norm = in_ln(h)
+                    pending_mlp, h = _gen_attn_and_mlp(blk, g_norm, h, uk_tuple[i], uv_tuple[i], cos_t, sin_t)
+                if pending_mlp is not None:
+                    h = h + pending_mlp
+                return h
+
+            # Compile or run the cross-block-fused batched gen_only DiT stack when single target layer
+            if not use_ckpt and len(target_set) == 1:
+                n_blocks = min(max_block_idx + 1, len(self.transformer.layers))
+                uk_tuple = tuple(und_kv[i][0] for i in range(n_blocks))
+                uv_tuple = tuple(und_kv[i][1] for i in range(n_blocks))
+                if self.config.compile_dit:
+                    compiled_fn = getattr(self, "_compiled_batched_gen_stack", None)
+                    compiled_nb = getattr(self, "_compiled_batched_gen_nblocks", None)
+                    if compiled_fn is None or compiled_nb != n_blocks:
+                        layers_slice = [self.transformer.layers[i] for i in range(n_blocks)]
+
+                        def _gen_stack_impl(
+                            g_start: Tensor,
+                            cos_t: Tensor,
+                            sin_t: Tensor,
+                            ukt: tuple[Tensor, ...],
+                            uvt: tuple[Tensor, ...],
+                        ) -> Tensor:
+                            return _run_gen_stack_fused(layers_slice, g_start, cos_t, sin_t, ukt, uvt)
+
+                        compiled_fn = torch.compile(_gen_stack_impl, mode=self.config.dit_compile_mode)
+                        self._compiled_batched_gen_stack = compiled_fn
+                        self._compiled_batched_gen_nblocks = n_blocks
+                    g = compiled_fn(g, cos_g, sin_g, uk_tuple, uv_tuple)
+                else:
+                    layers_slice = [self.transformer.layers[i] for i in range(n_blocks)]
+                    g = _run_gen_stack_fused(layers_slice, g, cos_g, sin_g, uk_tuple, uv_tuple)
+                lyr_num = n_blocks
+                captured[lyr_num] = g if keep_grad else g.detach()
+                return captured
 
             for idx in range(min(max_block_idx + 1, len(self.transformer.layers))):
                 blk = self.transformer.layers[idx]
                 k_u_g, v_u_g = und_kv[idx]
                 if use_ckpt:
                     g = torch.utils.checkpoint.checkpoint(
-                        _gen_block_forward, blk, g, k_u_g, v_u_g, use_reentrant=False
+                        _run_gen_block, blk, g, k_u_g, v_u_g, cos_g, sin_g, use_reentrant=False
                     )
                 else:
-                    g = _gen_block_forward(blk, g, k_u_g, v_u_g)
+                    g = _run_gen_block(blk, g, k_u_g, v_u_g, cos_g, sin_g)
                 lyr_num = idx + 1
                 if lyr_num in target_set:
                     captured[lyr_num] = g if keep_grad else g.detach()
@@ -1664,6 +1878,79 @@ class Cosmos3FeatureExtractor(BaseVAMExtractor):
         hidden_states: Tensor | None = None,
         **kwargs: Any,
     ) -> Cosmos3ExtractionOutput:
+        # Fast B=1 CUDA Graph path for frozen online inference (0.4s capture, 0.0 numerical diff).
+        if (
+            rgb_frames is not None
+            and latents is None
+            and hidden_states is None
+            and text_conditioning is None
+            and not kwargs
+            and not self.config.trainable_lora
+            and self.device.type == "cuda"
+            and len(self.config.hidden_layers) == 1
+            and rgb_frames.ndim == 5
+            and rgb_frames.shape[0] == 1
+            and rgb_frames.dtype == torch.uint8
+            and self._supports_fast_batched_gen()
+            and self._cached_und_kv is not None
+            and not getattr(self, "_extract_cg_disabled", False)
+            and os.environ.get("LEROBOT_COSMOS3_CUDA_GRAPH", "1") != "0"
+        ):
+            rgb_dev = rgb_frames.to(device=self.device, non_blocking=True).contiguous()
+            lyr = self.config.hidden_layers[0]
+            key = (tuple(rgb_dev.shape), rgb_dev.dtype, lyr)
+            cg_cache: dict[tuple, dict[str, Any]] = getattr(self, "_extract_cg_cache", None)
+            if cg_cache is None:
+                cg_cache = {}
+                self._extract_cg_cache = cg_cache
+            entry = cg_cache.get(key)
+            if entry is None:
+                if len(cg_cache) >= 2:
+                    cg_cache.clear()
+                try:
+                    static_rgb = rgb_dev.clone()
+                    s_cap = torch.cuda.Stream(device=self.device)
+                    s_cap.wait_stream(torch.cuda.current_stream(self.device))
+                    with torch.no_grad(), torch.cuda.stream(s_cap):
+                        for _ in range(3):
+                            w_lat = self.encode_latents(static_rgb)
+                            w_feat = self.forward_transformer_blocks(w_lat)[lyr]
+                        static_feat = w_feat.detach().clone()
+                        grid_shape = (
+                            int(w_lat.shape[2]),
+                            int(w_lat.shape[3]) // self.config.latent_patch_size,
+                            int(w_lat.shape[4]) // self.config.latent_patch_size,
+                        )
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph):
+                            g_lat = self.encode_latents(static_rgb)
+                            g_feat = self.forward_transformer_blocks(g_lat)[lyr]
+                            static_feat.copy_(g_feat)
+                    torch.cuda.current_stream(self.device).wait_stream(s_cap)
+                    entry = {
+                        "graph": graph,
+                        "static_rgb": static_rgb,
+                        "static_feat": static_feat,
+                        "grid_shape": grid_shape,
+                    }
+                    cg_cache[key] = entry
+                except Exception:  # noqa: BLE001 - safe fallback to eager
+                    self._extract_cg_disabled = True
+                    entry = None
+            if entry is not None:
+                entry["static_rgb"].copy_(rgb_dev)
+                entry["graph"].replay()
+                feat = entry["static_feat"].clone()
+                gs = entry["grid_shape"]
+                return Cosmos3ExtractionOutput(
+                    features=feat,
+                    features_by_layer={lyr: feat},
+                    grid_features_by_layer={lyr: feat.view(1, gs[0], gs[1], gs[2], -1)},
+                    grid_coords=None,
+                    grid_shape=gs,
+                    provenance=self.get_provenance(),
+                )
+
         base_out = super().extract(
             rgb_frames=rgb_frames,
             latents=latents,

@@ -98,12 +98,23 @@ class LoRALinear(nn.Module):
         return self.base_layer.out_features
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        lora_delta = functional.linear(functional.linear(input.float(), self.lora_A), self.lora_B) * self.scaling
+        if input.dtype in (torch.bfloat16, torch.float16):
+            lora_dtype = input.dtype
+        elif torch.is_autocast_enabled(input.device.type):
+            lora_dtype = torch.get_autocast_dtype(input.device.type)
+        else:
+            lora_dtype = self.lora_A.dtype
+        x_lora = input if input.dtype == lora_dtype else input.to(dtype=lora_dtype)
+        lora_a = self.lora_A if self.lora_A.dtype == lora_dtype else self.lora_A.to(dtype=lora_dtype)
+        lora_b = self.lora_B if self.lora_B.dtype == lora_dtype else self.lora_B.to(dtype=lora_dtype)
+        lora_delta = functional.linear(functional.linear(x_lora, lora_a), lora_b) * self.scaling
         if not self.use_dora or self.dora_magnitude is None:
             result = self.base_layer(input)
-            return result + lora_delta.to(dtype=result.dtype)
+            return result + (
+                lora_delta if lora_delta.dtype == result.dtype else lora_delta.to(dtype=result.dtype)
+            )
         base_no_bias = functional.linear(input, self.base_layer.weight, None)
-        combined = base_no_bias.float() + lora_delta
+        combined = base_no_bias.float() + lora_delta.float()
         adapted_weight = self.base_layer.weight.float() + (self.lora_B @ self.lora_A) * self.scaling
         weight_norm = torch.linalg.vector_norm(adapted_weight, dim=1).clamp_min(1e-8)
         mag_scale = self.dora_magnitude / weight_norm
@@ -273,9 +284,7 @@ def merge_lora_into_base(model: nn.Module) -> tuple[str, ...]:
             if module.use_dora and module.dora_magnitude is not None:
                 weight_norm = torch.linalg.vector_norm(adapted_fp32, dim=1, keepdim=True).clamp_min(1e-8)
                 adapted_fp32 = adapted_fp32 * (module.dora_magnitude.unsqueeze(1) / weight_norm)
-            fused_weight = adapted_fp32.to(
-                device=base_layer.weight.device, dtype=base_layer.weight.dtype
-            )
+            fused_weight = adapted_fp32.to(device=base_layer.weight.device, dtype=base_layer.weight.dtype)
             fused_layer = nn.Linear(
                 module.in_features,
                 module.out_features,

@@ -95,8 +95,12 @@ def _load_normalizer(run_dir: Path, checkpoint_metadata: dict[str, Any]) -> Smol
     return SmolVLANormalizer(**{key: tensors[key].float() for key in required})
 
 
-def restore_uint8_history(history: Tensor, expected_frames: int = 5) -> Tensor:
-    """Invert rollout uint8-to-float preparation and ensure [B, 3, T, 480, 640] uint8."""
+def restore_uint8_history(
+    history: Tensor,
+    expected_frames: int = 5,
+    target_size: tuple[int, int] = (480, 640),
+) -> Tensor:
+    """Invert rollout uint8-to-float preparation and ensure [B, 3, T, H_tgt, W_tgt] uint8."""
 
     if history.ndim == 4:
         # [B, 3, H, W] -> expand to expected_frames along temporal dimension
@@ -105,11 +109,14 @@ def restore_uint8_history(history: Tensor, expected_frames: int = 5) -> Tensor:
         raise ValueError(
             f"history must have shape [B, 3, {expected_frames}, H, W], got {tuple(history.shape)}"
         )
-    if tuple(history.shape[3:]) != (480, 640):
+    tgt_h, tgt_w = int(target_size[0]), int(target_size[1])
+    if tuple(history.shape[3:]) != (tgt_h, tgt_w):
         b, c, t, h, w = history.shape
         flat = history.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w).float()
-        resized = torch.nn.functional.interpolate(flat, size=(480, 640), mode="bilinear", align_corners=False)
-        history = resized.reshape(b, t, c, 480, 640).permute(0, 2, 1, 3, 4).contiguous()
+        resized = torch.nn.functional.interpolate(
+            flat, size=(tgt_h, tgt_w), mode="bilinear", align_corners=False
+        )
+        history = resized.reshape(b, t, c, tgt_h, tgt_w).permute(0, 2, 1, 3, 4).contiguous()
         if history.amax().item() <= 1.0:
             return (history * 255.0).round().clamp(0, 255).to(dtype=torch.uint8)
         return history.round().clamp(0, 255).to(dtype=torch.uint8)
@@ -142,6 +149,8 @@ class VideoVAMPolicy(PreTrainedPolicy):
         super().__init__(config)
         self._action_queue: deque[Tensor] = deque()
         self._frame_history: deque[Tensor] = deque(maxlen=max(1, int(getattr(config, "history_size", 5))))
+        self._timed_frame_history: deque[tuple[float, Tensor]] = deque(maxlen=256)
+        self._last_history_tensor: Tensor | None = None
         self._auto_frame_index: int = 0
         self.rtc_processor: RTCProcessor | None = None
         self._closed = False
@@ -201,6 +210,10 @@ class VideoVAMPolicy(PreTrainedPolicy):
             ),
             input_channels=input_channels,
         ).eval()
+        if str(config.device).startswith("cuda"):
+            from .triton_kernels import patch_model_with_triton_kernels
+
+            patch_model_with_triton_kernels(self.decoder, patch_mlp=False)
         should_compile = getattr(config, "cosmos_torch_compile", False)
         if should_compile and str(config.device).startswith("cuda") and hasattr(torch, "compile"):
             torch.set_float32_matmul_precision("high")
@@ -377,6 +390,10 @@ class VideoVAMPolicy(PreTrainedPolicy):
                     compile_vae=bool(getattr(self.config, "cosmos_torch_compile", False)),
                 )
             )
+            if str(self.config.device).startswith("cuda") and hasattr(extractor, "transformer"):
+                from .triton_kernels import patch_model_with_triton_kernels
+
+                patch_model_with_triton_kernels(extractor.transformer, patch_mlp=False)
             return extractor, torch.zeros(1, 1, device=self.config.device)
 
         from .ltx_extractor import LTXExtractor, LTXExtractorConfig
@@ -444,7 +461,8 @@ class VideoVAMPolicy(PreTrainedPolicy):
             )
             hist_t = int(images.shape[2])
             expected_t_lat = 1 if hist_t <= 1 else (1 + (hist_t - 1 + 3) // 4)
-            expected = (1, expected_t_lat * 300, expected_ch)
+            expected_hw = (int(images.shape[3]) // 32) * (int(images.shape[4]) // 32)
+            expected = (1, expected_t_lat * expected_hw, expected_ch)
         elif self.config.backend == "cosmos":
             prompt = self.prompt_embedding
             if prompt.shape[0] != 1:
@@ -528,12 +546,36 @@ class VideoVAMPolicy(PreTrainedPolicy):
         elif single_frame.ndim == 3 and single_frame.shape[0] == 3:
             single_frame = single_frame.unsqueeze(0)
         expected_hist = max(1, int(getattr(self.config, "history_size", 5)))
+        hist_stride = max(1, int(getattr(self.config, "history_stride", 1)))
+        if hist_stride > 1 and expected_hist > 1:
+            import time
+
+            now_s = time.monotonic()
+            frame_cpu = single_frame.detach().to(device="cpu")
+            self._timed_frame_history.append((now_s, frame_cpu))
+            # Prune frames older than 2x the required horizon (with a 1s margin)
+            fps = max(1.0, float(getattr(self.config, "cosmos3_fps", 30.0)))
+            dt = hist_stride / fps
+            max_age = max(5.0, dt * expected_hist * 2.0 + 1.0)
+            while len(self._timed_frame_history) > expected_hist and (
+                now_s - self._timed_frame_history[0][0] > max_age
+            ):
+                self._timed_frame_history.popleft()
+            buf = list(self._timed_frame_history)
+            selected: list[Tensor] = []
+            for k in range(expected_hist - 1, -1, -1):
+                target_t = now_s - k * dt
+                best_f = min(buf, key=lambda item: abs(item[0] - target_t))[1]
+                selected.append(best_f)
+            self._last_history_tensor = torch.stack(selected, dim=2)
+            return self._last_history_tensor
         if not self._frame_history:
             for _ in range(expected_hist):
                 self._frame_history.append(single_frame)
         else:
             self._frame_history.append(single_frame)
-        return torch.stack(list(self._frame_history), dim=2)
+        self._last_history_tensor = torch.stack(list(self._frame_history), dim=2)
+        return self._last_history_tensor
 
     @torch.no_grad()
     def predict_action_chunk(
@@ -557,8 +599,8 @@ class VideoVAMPolicy(PreTrainedPolicy):
             if isinstance(single, Tensor):
                 history = single.unsqueeze(0) if single.ndim == 3 else single
         if not isinstance(history, Tensor):
-            if _history_already_updated and self._frame_history:
-                history = torch.stack(list(self._frame_history), dim=2)
+            if _history_already_updated and self._last_history_tensor is not None:
+                history = self._last_history_tensor
             else:
                 history = self._update_frame_history(batch)
             if not isinstance(history, Tensor):
@@ -574,7 +616,9 @@ class VideoVAMPolicy(PreTrainedPolicy):
             state = state[:, :expected_state_dim]
         if not isinstance(state, Tensor) or tuple(state.shape) != (1, expected_state_dim):
             raise ValueError(f"{OBS_STATE} must have shape [1, {expected_state_dim}]")
-        images = restore_uint8_history(history, expected_frames=expected_hist)
+        tgt_h = int(getattr(self.config, "cosmos3_image_height", 480))
+        tgt_w = int(getattr(self.config, "cosmos3_image_width", 640))
+        images = restore_uint8_history(history, expected_frames=expected_hist, target_size=(tgt_h, tgt_w))
         feature_seed = self._feature_seed(batch, feature_noise_seed)
         context = self._extract_context(images, feature_seed)
         self._last_context = context
@@ -670,6 +714,8 @@ class VideoVAMPolicy(PreTrainedPolicy):
     def reset(self) -> None:
         self._action_queue.clear()
         self._frame_history.clear()
+        self._timed_frame_history.clear()
+        self._last_history_tensor = None
         self._auto_frame_index = 0
         if self.rtc_processor is not None:
             self.rtc_processor.reset_tracker()

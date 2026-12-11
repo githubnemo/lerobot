@@ -211,9 +211,12 @@ class XVLAModel(nn.Module):
 
         batch_size = input_ids.shape[0]
         t = (
-            torch.rand(1, device=input_ids.device, dtype=target_dtype)
-            + torch.arange(batch_size, device=input_ids.device, dtype=target_dtype) / batch_size
-        ) % (1 - 1e-5)
+            (
+                torch.rand(1, device=input_ids.device, dtype=torch.float32)
+                + torch.arange(batch_size, device=input_ids.device, dtype=torch.float32) / batch_size
+            )
+            % (1 - 1e-5)
+        ).to(dtype=target_dtype)
 
         action_noisy = torch.randn_like(action) * t.view(-1, 1, 1) + action * (1 - t).view(-1, 1, 1)
         proprio_m, action_noisy_m = self.action_space.preprocess(proprio, action_noisy)
@@ -441,7 +444,7 @@ class XVLAPolicy(PreTrainedPolicy):
     def _get_action_chunk(self, batch: dict[str, Tensor], *, noise: Tensor | None = None) -> Tensor:
         inputs = self._build_model_inputs(batch)
         actions = self.model.generate_actions(**inputs, steps=self.config.num_denoising_steps, noise=noise)
-        return actions
+        return actions.to(dtype=torch.float32)
 
     @torch.no_grad()
     def predict_action_chunk(self, batch: dict[str, Tensor], *, noise: Tensor | None = None) -> Tensor:

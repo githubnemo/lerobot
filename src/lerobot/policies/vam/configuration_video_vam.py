@@ -71,6 +71,7 @@ class VideoVAMConfig(PreTrainedConfig):
 
     camera_key: str = "observation.images.front"
     history_size: int = 5
+    history_stride: int = 1
     delta_actions: bool = False
     state_dim: int = 6
     state_feature_groups: str = "pos"
@@ -113,6 +114,8 @@ class VideoVAMConfig(PreTrainedConfig):
     cosmos3_quantization: str | None = None
     cosmos3_prompt: str = "take cube out of box"
     cosmos3_fps: float = 10.0
+    cosmos3_image_height: int = 480
+    cosmos3_image_width: int = 640
     flux2_lora_weights: Path | None = None
     flux2_lora_rank: int | None = None
     flux2_lora_alpha: float | None = None

@@ -9,8 +9,13 @@ Implements first-principles fixes for the offline-to-closed-loop gap (arXiv:2611
 
 from __future__ import annotations
 
+import contextlib
+import math
+from collections.abc import Iterable, Iterator
+from typing import Any
+
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
 STATE_FEATURE_GROUP_DIMS: dict[str, int | None] = {
     "pos": 6,
@@ -148,9 +153,9 @@ def compute_episode_frame_weights(
         radius = max(1, int(round(0.5 * fps)))
         # Dilate critical mask by +/- radius frames
         kernel = torch.ones((1, 1, 2 * radius + 1), dtype=torch.float32)
-        dilated = torch.nn.functional.conv1d(
-            crit_seed.float().view(1, 1, -1), kernel, padding=radius
-        ).view(-1)
+        dilated = torch.nn.functional.conv1d(crit_seed.float().view(1, 1, -1), kernel, padding=radius).view(
+            -1
+        )
         weights[dilated > 0.5] = float(critical_weight)
 
     return weights
@@ -193,9 +198,297 @@ def apply_calibration_and_dropout(
 
     if state_dropout_prob > 0.0:
         b = out_states.shape[0]
-        drop = torch.rand((b, 1), device=out_states.device, generator=generator) < float(state_dropout_prob)
-        if drop.any():
-            out_states = out_states.clone()
-            out_states = out_states.masked_fill(drop, 0.0)
+        drop_shape = (b,) + (1,) * (out_states.ndim - 1)
+        drop = torch.rand(drop_shape, device=out_states.device, generator=generator) < float(
+            state_dropout_prob
+        )
+        out_states = out_states.masked_fill(drop, 0.0)
 
     return out_states, out_actions
+
+
+class PowerLawEMA:
+    """Power-law Exponential Moving Average over trainable parameters with FP32 shadow master buffers.
+
+    Always maintains shadow buffers in ``torch.float32`` so ``bfloat16`` model parameters never
+    suffer mantissa underflow when ``1 - decay < 2^-8`` (e.g. ``max_decay = 0.999``).
+    Uses the power-law warmup decay schedule ``decay(step) = min(max_decay, (1 + step) / (10 + step))``.
+    Supports mixed parameter dtypes/devices and safe in-place parameter swapping via
+    :meth:`average_parameters` during validation and checkpoint saving.
+    """
+
+    def __init__(self, params: Iterable[nn.Parameter], *, max_decay: float = 0.999) -> None:
+        if not 0.0 <= float(max_decay) < 1.0:
+            raise ValueError(f"max_decay must be in [0, 1), got {max_decay}")
+        self.max_decay = float(max_decay)
+        self.params: list[nn.Parameter] = [p for p in params if p.requires_grad]
+        # Always keep shadow weights in float32 to prevent BF16 lerp underflow!
+        self.shadow: list[Tensor] = [p.detach().to(dtype=torch.float32).clone() for p in self.params]
+        self._fp32_groups: list[tuple[list[Tensor], list[Tensor]]] = []
+        self._lowp_pairs: list[tuple[Tensor, nn.Parameter]] = []
+        grouped: dict[torch.device, tuple[list[Tensor], list[Tensor]]] = {}
+        for p, s in zip(self.params, self.shadow, strict=True):
+            if p.dtype == torch.float32:
+                if p.device not in grouped:
+                    grouped[p.device] = ([], [])
+                grouped[p.device][0].append(s)
+                grouped[p.device][1].append(p)
+            else:
+                self._lowp_pairs.append((s, p))
+        self._fp32_groups = list(grouped.values())
+
+    def decay_for_step(self, step: int) -> float:
+        step_f = float(max(0, int(step)))
+        return min(self.max_decay, (1.0 + step_f) / (10.0 + step_f))
+
+    @torch.no_grad()
+    def update(self, step: int) -> float:
+        """Update FP32 shadow weights in-place and return decay."""
+        decay = self.decay_for_step(step)
+        weight = 1.0 - decay
+        if weight > 0.0:
+            for shadow_grp, param_grp in self._fp32_groups:
+                torch._foreach_lerp_(shadow_grp, param_grp, weight)
+            if self._lowp_pairs:
+                # Batch-convert low-precision params to fp32 per device or lerp individually
+                for s, p in self._lowp_pairs:
+                    s.lerp_(p.detach().float(), weight)
+        return decay
+
+    @contextlib.contextmanager
+    def average_parameters(self) -> Iterator[None]:
+        """Temporarily swap live parameters with EMA shadow weights (cast to param dtype)."""
+        backup: list[Tensor] = []
+        with torch.no_grad():
+            for p, s in zip(self.params, self.shadow, strict=True):
+                backup.append(p.detach().clone())
+                p.copy_(s.to(dtype=p.dtype))
+        try:
+            yield
+        finally:
+            with torch.no_grad():
+                for p, b in zip(self.params, backup, strict=True):
+                    p.copy_(b)
+
+
+def zeropower_via_newtonschulz5(g: Tensor, *, steps: int = 5, eps: float = 1e-7) -> Tensor:
+    """5-step quintic Newton-Schulz iteration computing the orthogonal polar factor of a 2D matrix.
+
+    Runs in BF16 on CUDA Tensor Cores (or FP32 on CPU) using Keller Jordan's Muon coefficients
+    ``(a=3.4445, b=-4.7750, c=2.0315)``.
+    """
+    if g.ndim != 2:
+        raise ValueError(f"zeropower_via_newtonschulz5 expects a 2D tensor, got shape {tuple(g.shape)}")
+    a, b, c = 3.4445, -4.7750, 2.0315
+    work_dtype = torch.bfloat16 if g.is_cuda else torch.float32
+    x = g.to(dtype=work_dtype)
+    transposed = x.shape[0] > x.shape[1]
+    if transposed:
+        x = x.T
+    x = x / (x.norm() + eps)
+    for _ in range(steps):
+        a_mat = x @ x.T
+        b_mat = b * a_mat + c * (a_mat @ a_mat)
+        x = a * x + b_mat @ x
+    if transposed:
+        x = x.T
+    return x.to(dtype=g.dtype)
+
+
+class Muon(torch.optim.Optimizer):
+    """Hybrid Muon (5-step BF16 Newton-Schulz) + auxiliary AdamW optimizer in a single Optimizer.
+
+    Param groups with ``use_muon=True`` update 2D matrices via Nesterov momentum + 5-step
+    Newton-Schulz orthogonalization with Moonlight RMS-matched scaling ``0.2 * sqrt(max(M, N))``
+    (so the same ``lr`` scale transfers directly from AdamW). Param groups with ``use_muon=False``
+    run decoupled AdamW.
+    """
+
+    def __init__(
+        self,
+        params: Any,
+        lr: float = 1e-4,
+        momentum: float = 0.95,
+        nesterov: bool = True,
+        ns_steps: int = 5,
+        betas: tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        weight_decay: float = 1e-10,
+        use_muon: bool = True,
+    ) -> None:
+        defaults = {
+            "lr": lr,
+            "momentum": momentum,
+            "nesterov": nesterov,
+            "ns_steps": ns_steps,
+            "betas": betas,
+            "eps": eps,
+            "weight_decay": weight_decay,
+            "use_muon": use_muon,
+        }
+        super().__init__(params, defaults)
+
+    @torch.no_grad()
+    def step(self, closure: Any = None) -> Any:
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            lr = float(group["lr"])
+            wd = float(group["weight_decay"])
+            if group.get("use_muon", True):
+                momentum = float(group["momentum"])
+                nesterov = bool(group["nesterov"])
+                ns_steps = int(group["ns_steps"])
+                for p in group["params"]:
+                    grad = p.grad
+                    if grad is None:
+                        continue
+                    state = self.state[p]
+                    if "momentum_buffer" not in state:
+                        state["momentum_buffer"] = torch.zeros_like(grad)
+                    buf = state["momentum_buffer"]
+                    buf.mul_(momentum).add_(grad)
+                    g = grad.add(buf, alpha=momentum) if nesterov else buf
+                    if g.ndim == 2:
+                        update = zeropower_via_newtonschulz5(g, steps=ns_steps)
+                        # Moonlight RMS-matching scale: matches AdamW update RMS (~0.2) at identical LR
+                        rms_scale = 0.2 * math.sqrt(float(max(p.shape[0], p.shape[1])))
+                        if wd != 0.0:
+                            p.mul_(1.0 - lr * wd)
+                        p.add_(update.to(dtype=p.dtype), alpha=-lr * rms_scale)
+                    else:
+                        if wd != 0.0:
+                            p.mul_(1.0 - lr * wd)
+                        p.add_(g.to(dtype=p.dtype), alpha=-lr)
+            else:
+                beta1, beta2 = group["betas"]
+                eps = float(group["eps"])
+                for p in group["params"]:
+                    grad = p.grad
+                    if grad is None:
+                        continue
+                    state = self.state[p]
+                    if len(state) == 0:
+                        state["step"] = 0
+                        state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                        state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                    state["step"] += 1
+                    step_t = state["step"]
+                    exp_avg: Tensor = state["exp_avg"]
+                    exp_avg_sq: Tensor = state["exp_avg_sq"]
+                    g_f = grad.float()
+                    exp_avg.mul_(beta1).add_(g_f, alpha=1.0 - beta1)
+                    exp_avg_sq.mul_(beta2).addcmul_(g_f, g_f, value=1.0 - beta2)
+                    bc1 = 1.0 - beta1**step_t
+                    bc2 = 1.0 - beta2**step_t
+                    step_size = lr / bc1
+                    denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
+                    if wd != 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_((exp_avg / denom).to(dtype=p.dtype), alpha=-step_size)
+
+        return loss
+
+
+_MUON_EXCLUDED_SUBSTRINGS = (
+    "lora_a",
+    "lora_b",
+    "dora_magnitude",
+    "embed",
+    "norm",
+    "bias",
+    "lm_head",
+    "state_proj",
+    "action_in_proj",
+    "action_out_proj",
+    "action_time_mlp",
+    "context_adapter",
+    "prefix_key_projection",
+    "prefix_value_projection",
+)
+
+
+def is_muon_eligible_param(name: str, param: nn.Parameter) -> bool:
+    """Return True for 2D interior transformer weight matrices suitable for Muon orthogonalization."""
+    if not param.requires_grad or param.ndim != 2:
+        return False
+    lower = name.lower()
+    return not any(tok in lower for tok in _MUON_EXCLUDED_SUBSTRINGS)
+
+
+def build_muon_adamw_optimizer(
+    named_params: Iterable[tuple[str, nn.Parameter]],
+    *,
+    lr: float = 1e-4,
+    muon_lr: float | None = None,
+    extra_adamw_groups: list[dict[str, Any]] | None = None,
+    weight_decay: float = 1e-10,
+    betas: tuple[float, float] = (0.9, 0.95),
+    eps: float = 1e-8,
+    momentum: float = 0.95,
+    ns_steps: int = 5,
+) -> Muon:
+    """Partition trainable parameters into 2D Muon matrices + auxiliary AdamW (1D/proj/embed/LoRA)."""
+    muon_params: list[nn.Parameter] = []
+    adamw_params: list[nn.Parameter] = []
+    for name, p in named_params:
+        if not p.requires_grad:
+            continue
+        if is_muon_eligible_param(name, p):
+            muon_params.append(p)
+        else:
+            adamw_params.append(p)
+
+    eff_muon_lr = float(lr if muon_lr is None else muon_lr)
+    param_groups: list[dict[str, Any]] = []
+    if muon_params:
+        param_groups.append(
+            {
+                "params": muon_params,
+                "lr": eff_muon_lr,
+                "base_lr": eff_muon_lr,
+                "use_muon": True,
+                "momentum": momentum,
+                "nesterov": True,
+                "ns_steps": ns_steps,
+                "weight_decay": weight_decay,
+            }
+        )
+    if adamw_params:
+        param_groups.append(
+            {
+                "params": adamw_params,
+                "lr": lr,
+                "base_lr": lr,
+                "use_muon": False,
+                "betas": betas,
+                "eps": eps,
+                "weight_decay": weight_decay,
+            }
+        )
+    if extra_adamw_groups:
+        for grp in extra_adamw_groups:
+            if grp.get("params"):
+                grp_copy = dict(grp)
+                grp_copy.setdefault("lr", lr)
+                grp_copy.setdefault("base_lr", grp_copy["lr"])
+                grp_copy["use_muon"] = False
+                grp_copy.setdefault("betas", betas)
+                grp_copy.setdefault("eps", eps)
+                grp_copy.setdefault("weight_decay", weight_decay)
+                param_groups.append(grp_copy)
+
+    if not param_groups:
+        raise ValueError("build_muon_adamw_optimizer received no trainable parameters")
+    return Muon(
+        param_groups,
+        lr=lr,
+        momentum=momentum,
+        ns_steps=ns_steps,
+        betas=betas,
+        eps=eps,
+        weight_decay=weight_decay,
+    )

@@ -23,6 +23,7 @@ import torch
 from lerobot.configs import FeatureType, PipelineFeatureType, PolicyFeature
 from lerobot.lerobot_types import EnvTransition, TransitionKey
 from lerobot.processor import (
+    DeviceProcessorStep,
     ObservationProcessorStep,
     PolicyAction,
     PolicyProcessorPipeline,
@@ -77,7 +78,8 @@ def make_xvla_pre_post_processors(
     ]
     output_steps = [
         steps.unnormalize,
-        steps.to_cpu,
+        # float32 so downstream numpy conversion works even when the policy runs in bf16.
+        DeviceProcessorStep(device="cpu", float_dtype="float32"),
     ]
 
     return make_policy_processor_pipelines(input_steps=input_steps, output_steps=output_steps)

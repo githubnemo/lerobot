@@ -27,7 +27,15 @@ class SmolVLAConfig(PreTrainedConfig):
     # Input / output structure.
     n_obs_steps: int = 1
     history_size: int = 1
+    history_stride: int = 1
+    history_offsets: list[int] | None = None
     delta_actions: bool = False
+    delta_action_mean: list[float] | None = None
+    delta_action_std: list[float] | None = None
+    state_pos_mean: list[float] | None = None
+    state_pos_std: list[float] | None = None
+    abs_action_mean: list[float] | None = None
+    abs_action_std: list[float] | None = None
     state_feature_groups: str = "pos"
     state_dropout_prob: float = 0.0
     chunk_size: int = 50
@@ -122,6 +130,24 @@ class SmolVLAConfig(PreTrainedConfig):
     compile_model: bool = False  # Whether to use torch.compile for model optimization
     compile_mode: str = "max-autotune"  # Torch compile mode
 
+    # Opt-in warm-startable modern architecture upgrades (all disabled by default for 100% backward compatibility)
+    use_gated_attention: bool = False
+    use_adarms_zero: bool = False
+    adarms_bottleneck_dim: int = 128
+    use_value_residuals: bool = False
+    use_block_attnres: bool = False
+    attnres_num_blocks: int = 4
+    use_factorized_telemetry_tokens: bool = False
+    use_telemetry_adarms_bypass: bool = False
+    use_2d_spatial_bias: bool = False
+    use_visual_attn_res: bool = False
+    use_history_pose_cond: bool = False
+    use_plucker_rays: bool = False
+    use_temporal_attn_res: bool = False
+    vlm_lora_start_layer: int = -1
+    vlm_lora_rank: int = 8
+    vlm_lora_alpha: float = 16.0
+
     def __post_init__(self):
         super().__post_init__()
 
@@ -135,6 +161,34 @@ class SmolVLAConfig(PreTrainedConfig):
             raise NotImplementedError(
                 "`use_delta_joint_actions_aloha` is used by smolvla for aloha real models. It is not ported yet in LeRobot."
             )
+        if self.adarms_bottleneck_dim <= 0:
+            raise ValueError(f"`adarms_bottleneck_dim` must be > 0, got {self.adarms_bottleneck_dim}.")
+        if self.attnres_num_blocks <= 0:
+            raise ValueError(f"`attnres_num_blocks` must be > 0, got {self.attnres_num_blocks}.")
+        if self.vlm_lora_start_layer >= 0 and self.vlm_lora_rank <= 0:
+            raise ValueError(
+                f"`vlm_lora_rank` must be > 0 when VLM LoRA is enabled, got {self.vlm_lora_rank}."
+            )
+        if self.history_offsets is not None:
+            if len(self.history_offsets) == 0:
+                raise ValueError("`history_offsets` must be a non-empty list of ints.")
+            offs = [int(o) for o in self.history_offsets]
+            if any(o > 0 for o in offs):
+                raise ValueError(
+                    f"`history_offsets` must contain only non-positive frame offsets, got {offs}."
+                )
+            if offs != sorted(offs):
+                raise ValueError(
+                    f"`history_offsets` must be sorted ascending (oldest -> newest), got {offs}."
+                )
+            if offs[-1] != 0:
+                raise ValueError(f"`history_offsets` must end with 0 (current frame), got {offs}.")
+            self.history_offsets = offs
+            self.history_size = len(offs)
+        if self.history_size <= 0:
+            raise ValueError(f"`history_size` must be > 0, got {self.history_size}.")
+        if self.history_stride <= 0:
+            raise ValueError(f"`history_stride` must be > 0, got {self.history_stride}.")
 
     def validate_features(self) -> None:
         if self.input_features is None:

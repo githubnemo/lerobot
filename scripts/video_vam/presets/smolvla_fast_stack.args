@@ -1,0 +1,26 @@
+# Ultra-fast SmolVLA trainer with pre-cached frozen SigLIP embeddings, Flash SDPA, BF16 & CUDA graphs.
+#! trainer: train_smolvla_fast.py
+--dataset-repo-id Orellius/so101_stack_cubes_full_telemetry
+--dataset-revision d7fc3c81f124886f9a1ec4840891660d60691424
+--train-episodes 0:52
+--val-episodes 52:60
+--pretrained-path lerobot/smolvla_base
+--task "Stack the cubes on top of each other"
+--state-feature-groups pos
+--state-dropout-prob 0.25
+--state-offset-aug-deg 5.0
+--aug-passes 6
+--critical-weight 4.0
+--idle-weight 0.1
+--batch-size 64
+--lr 1e-4
+--decay-lr 2.5e-6
+--warmup-steps 1000
+--max-steps 40000
+--val-every 2500
+--val-stride 15
+--log-every 500
+--compile
+--compile-mode reduce-overhead
+--seed 42
+--output-dir outputs/train/${RUN_TAG}

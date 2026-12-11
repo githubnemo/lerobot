@@ -109,7 +109,11 @@ def run_mismatch_eval(
     env = env_factory()
     try:
         for ep_idx in range(num_episodes):
-            obs, _ = env.reset(seed=cfg.seed + ep_idx)
+            reset_kwargs: dict[str, Any] = {"seed": cfg.seed + ep_idx}
+            # Avoid double-applying cal_offset/brightness if the underlying MuJoCo env also has realism enabled
+            if hasattr(env, "realism"):
+                reset_kwargs["options"] = {"cal_offset_deg": 0.0, "brightness_scale": 1.0}
+            obs, _ = env.reset(**reset_kwargs)
             # Constant per-episode calibration drift on arm joints 0..4
             cal_offset = (
                 rng.uniform(-cfg.cal_offset_deg, cfg.cal_offset_deg, size=5).astype(np.float32)
@@ -125,7 +129,8 @@ def run_mismatch_eval(
 
             for step_i in range(cfg.max_steps):
                 steps_taken = step_i + 1
-                raw_img = np.asarray(obs["pixels"], dtype=np.float32)
+                raw_pixels = obs["pixels"]["front"] if isinstance(obs["pixels"], dict) else obs["pixels"]
+                raw_img = np.asarray(raw_pixels, dtype=np.float32)
                 if cfg.brightness_scale != 1.0:
                     raw_img = np.clip(raw_img * cfg.brightness_scale, 0.0, 255.0)
                 frame_t = torch.from_numpy(raw_img.astype(np.uint8)).permute(2, 0, 1).contiguous()
@@ -135,7 +140,7 @@ def run_mismatch_eval(
                 else:
                     frames.append(frame_t)
 
-                true_state = np.asarray(obs["agent_pos"][:6], dtype=np.float32)
+                true_state = np.asarray(obs["agent_pos"], dtype=np.float32)
                 max_move = max(max_move, float(np.abs(true_state[:5] - init_true_pos[:5]).max()))
 
                 # Robot reports calibrated (shifted) state: q_obs = q_true + cal_offset
@@ -193,6 +198,14 @@ def _build_cli() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Closed-loop MuJoCo mismatch eval harness for SO-101.")
     p.add_argument("--policy-type", choices=("video_vam", "smolvla"), required=True)
     p.add_argument("--checkpoint", type=str, required=True)
+    p.add_argument("--env", choices=("cube_box", "stack_cubes"), default="stack_cubes")
+    p.add_argument(
+        "--realism",
+        choices=("clean", "training_nominal", "realistic_bench", "domain_rand"),
+        default="realistic_bench",
+        help="MuJoCo actuator lag / droop / camera wobble / visual DR preset.",
+    )
+    p.add_argument("--record-all-telemetry", action="store_true", help="Expose 48-D simulated STS3215 state.")
     p.add_argument("--num-episodes", type=int, default=20)
     p.add_argument("--cal-offset-deg", type=float, default=5.0)
     p.add_argument("--brightness-scale", type=float, default=0.7)
@@ -200,7 +213,7 @@ def _build_cli() -> argparse.ArgumentParser:
     p.add_argument("--sim-latency-ms", type=float, default=300.0)
     p.add_argument("--execution-horizon", type=int, default=15)
     p.add_argument("--max-steps", type=int, default=150)
-    p.add_argument("--task", type=str, default="Grab the purple cube and put it into the cardboard box")
+    p.add_argument("--task", type=str, default=None)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--mock-env", action="store_true", help="Use CPU kinematic mock instead of MuJoCo")
     p.add_argument("--output-json", type=Path, default=None)
@@ -209,6 +222,12 @@ def _build_cli() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_cli().parse_args(argv)
+    if args.task is None:
+        args.task = (
+            "Pick up the red cube and stack it on top of the blue cube"
+            if args.env == "stack_cubes"
+            else "Grab the purple cube and put it into the cardboard box"
+        )
     device = torch.device(args.device)
 
     if args.policy_type == "video_vam":
@@ -258,6 +277,19 @@ def main(argv: list[str] | None = None) -> int:
     def env_factory() -> Any:
         if args.mock_env:
             return MockSO101MismatchEnv()
+        if args.env == "stack_cubes":
+            from lerobot.envs.so101_stack_cubes import SO101StackCubesEnv
+
+            return SO101StackCubesEnv(
+                obs_type="pixels_agent_pos",
+                render_mode="rgb_array",
+                observation_width=640,
+                observation_height=480,
+                randomize=True,
+                reward_mode="sparse",
+                realism=args.realism,
+                record_all_telemetry=args.record_all_telemetry,
+            )
         from lerobot.envs.so101_cube_box import SO101CubeBoxEnv
 
         return SO101CubeBoxEnv(
@@ -267,6 +299,8 @@ def main(argv: list[str] | None = None) -> int:
             observation_height=480,
             randomize=True,
             reward_mode="sparse",
+            realism=args.realism,
+            record_all_telemetry=args.record_all_telemetry,
         )
 
     cfg = MismatchConfig(

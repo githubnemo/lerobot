@@ -874,6 +874,7 @@ def train(cfg: TrainPipelineConfig) -> None:
             f"Start offline training on a fixed dataset, with effective batch size: {effective_batch_size}"
         )
 
+    train_wall_start = time.perf_counter()
     for _ in range(step, cfg.steps):
         step_start = time.perf_counter()
         batch = next(dl_iter)
@@ -905,10 +906,13 @@ def train(cfg: TrainPipelineConfig) -> None:
         if is_main_process():
             progbar.update(1)
         train_tracker.step()
-        is_log_step = cfg.log_freq > 0 and step % cfg.log_freq == 0
-        is_saving_step = should_save_checkpoint(step, cfg.save_freq, cfg.steps)
+        time_limit_reached = cfg.max_train_seconds is not None and (
+            time.perf_counter() - train_wall_start
+        ) >= float(cfg.max_train_seconds)
+        is_log_step = (cfg.log_freq > 0 and step % cfg.log_freq == 0) or time_limit_reached
+        is_saving_step = should_save_checkpoint(step, cfg.save_freq, cfg.steps) or time_limit_reached
         is_env_eval_step = cfg.env_eval_freq > 0 and step % cfg.env_eval_freq == 0
-        is_eval_step = cfg.eval_steps > 0 and step % cfg.eval_steps == 0
+        is_eval_step = (cfg.eval_steps > 0 and step % cfg.eval_steps == 0) or time_limit_reached
 
         if is_log_step:
             # Collective reduce must run on every rank, before the main-process gate below.
@@ -953,6 +957,12 @@ def train(cfg: TrainPipelineConfig) -> None:
                 logging.info(f"step {step}: eval_loss={eval_loss:.4f}")
                 if trackio_logger:
                     trackio_logger.log_dict({"eval_loss": eval_loss}, step=step, mode="eval")
+
+        if time_limit_reached and is_main_process():
+            logging.info(
+                f"Reached max_train_seconds={cfg.max_train_seconds}s at step {step}; "
+                f"saving final checkpoint and stopping cleanly."
+            )
 
         if cfg.save_checkpoint and is_saving_step:
             # Collective: every rank participates (gathers / DCP shard writes); rank-0-only file
@@ -1045,6 +1055,9 @@ def train(cfg: TrainPipelineConfig) -> None:
                     trackio_logger.log_video(eval_info["overall"]["video_paths"][0], step, mode="eval")
 
             accelerator.wait_for_everyone()
+
+        if time_limit_reached:
+            break
 
     if is_main_process():
         progbar.close()

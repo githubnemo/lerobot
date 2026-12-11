@@ -26,11 +26,13 @@ Guarantees:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
 import os
 import random
+import shutil
 import sys
 import tempfile
 import time
@@ -56,12 +58,18 @@ from lerobot.common.run_artifacts import (
     save_weights_artifact,
 )
 from lerobot.datasets.vam import CUBE_OUT_OF_BOX_CONTRACT
+from lerobot.policies.common.dircos_minimax import (
+    QuantileMinimaxTracker,
+    compute_dircos_quantile_profile,
+)
 from lerobot.policies.vam.base.split_guard import (
     validate_manifests_for_protocol,
 )
 from lerobot.policies.vam.robustness import (
     STATE_FEATURE_GROUP_DIMS,
+    PowerLawEMA,
     apply_calibration_and_dropout,
+    build_muon_adamw_optimizer,
     compute_episode_frame_weights,
     sample_history_window_indices,
     slice_state_features,
@@ -678,6 +686,261 @@ def compute_training_normalizer(
     return normalizer
 
 
+def parse_history_offsets(
+    spec: str | Sequence[int] | None,
+    *,
+    allow_future: bool = False,
+) -> tuple[int, ...] | None:
+    """Parse multi-scale history frame offsets (e.g. ``'-150,-75,-30,-10,0'``) into a validated tuple.
+
+    Enforces strictly non-decreasing ordering and (unless ``allow_future=True``) strictly causal
+    offsets ending at ``0``.
+    """
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        cleaned = spec.strip()
+        if not cleaned:
+            return None
+        try:
+            parsed = tuple(int(tok.strip()) for tok in cleaned.split(",") if tok.strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid --history-offsets specification {spec!r}: {exc}") from exc
+    else:
+        parsed = tuple(int(x) for x in spec)
+    if not parsed:
+        return None
+    for idx in range(1, len(parsed)):
+        if parsed[idx] < parsed[idx - 1]:
+            raise ValueError(f"history_offsets must be non-decreasing (past -> present), got {list(parsed)}")
+    if not allow_future:
+        if any(o > 0 for o in parsed):
+            raise ValueError(f"Causal history_offsets cannot contain positive offsets: {list(parsed)}")
+        if parsed[-1] != 0:
+            raise ValueError(f"Causal history_offsets must end at 0 (current frame), got {list(parsed)}")
+    return parsed
+
+
+def clamp_history_window_indices(
+    frame: int,
+    ep_len: int,
+    offsets: Sequence[int],
+    *,
+    jitter_frames: int = 0,
+    static_prob: float = 0.0,
+    generator: torch.Generator | None = None,
+) -> list[int]:
+    """Resolve per-episode clamped frame indices ``clamp(frame + offset_k, 0, ep_len - 1)``."""
+    if ep_len <= 0:
+        raise ValueError(f"ep_len must be positive, got {ep_len}")
+    curr = max(0, min(ep_len - 1, int(frame)))
+    n_off = len(offsets)
+    if n_off == 0:
+        raise ValueError("offsets must be non-empty")
+    if static_prob > 0.0 and n_off > 1:
+        eff_prob = min(0.5, static_prob * 3.0) if curr < 15 else static_prob
+        u = float(torch.rand(1, generator=generator).item())
+        if u < eff_prob:
+            return [curr] * n_off
+    if jitter_frames > 0 and n_off > 1:
+        raw: list[int] = []
+        for off in offsets[:-1]:
+            j = int(torch.randint(-jitter_frames, jitter_frames + 1, (1,), generator=generator).item())
+            raw.append(max(0, min(curr, curr + int(off) + j)))
+        raw.append(max(0, min(ep_len - 1, curr + int(offsets[-1]))))
+        raw.sort()
+        return raw
+    return [max(0, min(ep_len - 1, curr + int(off))) for off in offsets]
+
+
+def apply_history_calibration_and_dropout(
+    states: Tensor,
+    actions: Tensor | None,
+    history_states: Tensor | None = None,
+    *,
+    delta_actions: bool = False,
+    offset_aug_deg: float = 0.0,
+    state_dropout_prob: float = 0.0,
+    history_dropout_prob: float = 0.0,
+    arm_dim: int = 5,
+    generator: torch.Generator | None = None,
+) -> tuple[Tensor, Tensor | None, Tensor | None]:
+    """Apply delta conversion, shared-constant calibration offset, history dropout, and state dropout.
+
+    Crucially, when ``offset_aug_deg > 0`` the SAME constant offset ``c`` per sample is added
+    across ``states``, all ``T`` frames of ``history_states``, and (when non-delta) ``actions``.
+    When ``history_dropout_prob > 0``, with probability ``p`` per sample, past poses
+    ``history_states[:, :-1]`` are replaced with ``history_states[:, -1:]``.
+    """
+    out_states = states
+    out_actions = actions
+    out_hist = history_states
+
+    if delta_actions and out_actions is not None:
+        out_actions = out_actions.clone()
+        out_actions[..., :arm_dim] = out_actions[..., :arm_dim] - out_states[:, None, :arm_dim]
+
+    if offset_aug_deg > 0.0:
+        b = out_states.shape[0]
+        cal_off = (
+            torch.rand((b, arm_dim), device=out_states.device, dtype=out_states.dtype, generator=generator)
+            * 2.0
+            - 1.0
+        ) * float(offset_aug_deg)
+        out_states = out_states.clone()
+        out_states[:, :arm_dim] = out_states[:, :arm_dim] + cal_off
+        if out_hist is not None:
+            out_hist = out_hist.clone()
+            out_hist[:, :, :arm_dim] = out_hist[:, :, :arm_dim] + cal_off[:, None, :].to(
+                device=out_hist.device, dtype=out_hist.dtype
+            )
+        if out_actions is not None and not delta_actions:
+            out_actions = out_actions.clone()
+            out_actions[..., :arm_dim] = out_actions[..., :arm_dim] + cal_off[:, None, :]
+
+    if history_dropout_prob > 0.0 and out_hist is not None and out_hist.shape[1] > 1:
+        b = out_hist.shape[0]
+        h_drop = torch.rand((b, 1, 1), device=out_hist.device, generator=generator) < float(
+            history_dropout_prob
+        )
+        out_hist = out_hist.clone()
+        curr_pose = out_hist[:, -1:, :].expand_as(out_hist[:, :-1, :])
+        out_hist[:, :-1, :] = torch.where(h_drop, curr_pose, out_hist[:, :-1, :])
+
+    if state_dropout_prob > 0.0:
+        b = out_states.shape[0]
+        drop_shape = (b,) + (1,) * (out_states.ndim - 1)
+        drop = torch.rand(drop_shape, device=out_states.device, generator=generator) < float(
+            state_dropout_prob
+        )
+        out_states = out_states.masked_fill(drop, 0.0)
+        if out_hist is not None:
+            out_hist = out_hist.masked_fill(drop.view(b, 1, 1).to(device=out_hist.device), 0.0)
+
+    return out_states, out_actions, out_hist
+
+
+def load_init_backbone_lora(
+    transformer: nn.Module,
+    path: str | Path,
+    *,
+    rank: int | None = None,
+    alpha: float | None = None,
+    use_dora: bool | None = None,
+    require_nonzero: bool = True,
+) -> dict[str, Any]:
+    """Load pretrained Stage-1/Stage-2 Cosmos 3 LoRA weights into a trainable LoRA transformer.
+
+    Gracefully handles layer-count truncation (e.g. loading 28-layer Stage-1 LoRA into a 20-layer
+    Stage-2/Stage-3 backbone) and verifies that non-zero adapter weights were actually loaded.
+    """
+    from lerobot.policies.vam.cosmos3_lora import (
+        cosmos3_adapter_weights_file,
+        load_cosmos3_lora,
+    )
+
+    lora_path = Path(path).expanduser().resolve()
+    weights_file = cosmos3_adapter_weights_file(lora_path)
+    if not weights_file.is_file():
+        raise FileNotFoundError(f"--init-backbone-lora weights file not found: {lora_path}")
+
+    prev_grad = {
+        name: param.requires_grad
+        for name, param in transformer.named_parameters()
+        if name.endswith(("lora_A", "lora_B", "dora_magnitude"))
+    }
+    load_cosmos3_lora(
+        transformer,
+        weights_file,
+        rank=int(rank) if rank is not None else 16,
+        alpha=float(alpha) if alpha is not None else 32.0,
+        block_indices=range(len(transformer.layers)) if hasattr(transformer, "layers") else None,
+        use_dora=use_dora,
+    )
+
+    loaded_count = 0
+    max_abs_a = 0.0
+    max_abs_b = 0.0
+    total_sq_norm = 0.0
+    for name, param in transformer.named_parameters():
+        if not name.endswith(("lora_A", "lora_B", "dora_magnitude")):
+            continue
+        if name in prev_grad:
+            param.requires_grad_(prev_grad[name])
+        loaded_count += 1
+        val_max = float(param.detach().float().abs().max().item())
+        total_sq_norm += float(param.detach().float().square().sum().item())
+        if name.endswith("lora_A"):
+            max_abs_a = max(max_abs_a, val_max)
+        elif name.endswith("lora_B"):
+            max_abs_b = max(max_abs_b, val_max)
+
+    if loaded_count == 0:
+        raise ValueError(f"--init-backbone-lora loaded 0 LoRA parameters from {weights_file}")
+    total_norm = math.sqrt(total_sq_norm)
+    if require_nonzero and (total_norm <= 0.0 or max_abs_b <= 0.0):
+        raise ValueError(
+            f"--init-backbone-lora loaded zero/untrained LoRA weights from {weights_file} "
+            f"(loaded_tensors={loaded_count}, max_abs_lora_A={max_abs_a:.3e}, max_abs_lora_B={max_abs_b:.3e})"
+        )
+    return {
+        "path": str(weights_file),
+        "loaded_tensors": loaded_count,
+        "total_l2_norm": total_norm,
+        "max_abs_lora_A": max_abs_a,
+        "max_abs_lora_B": max_abs_b,
+    }
+
+
+def load_init_decoder_weights(decoder: nn.Module, path: str | Path) -> dict[str, list[str]]:
+    """Load compatible non-head weights from Stage-2 ``stage2_decoder.safetensors`` with ``strict=False``."""
+    ckpt_path = Path(path).expanduser().resolve()
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"--init-decoder-weights file not found: {ckpt_path}")
+
+    raw_sd = load_file(str(ckpt_path), device="cpu")
+    target_sd = decoder.state_dict()
+    compatible: dict[str, Tensor] = {}
+    skipped_head_or_unexpected: list[str] = []
+    skipped_shape: list[str] = []
+
+    for raw_k, tensor in raw_sd.items():
+        clean_k = raw_k[6:] if raw_k.startswith("model.") else raw_k
+        if clean_k.startswith(("state_pred_head.", "state_pred_pool.")) and clean_k not in target_sd:
+            skipped_head_or_unexpected.append(clean_k)
+            continue
+        if clean_k not in target_sd:
+            skipped_head_or_unexpected.append(clean_k)
+            continue
+        if tuple(tensor.shape) != tuple(target_sd[clean_k].shape):
+            skipped_shape.append(f"{clean_k} ({tuple(tensor.shape)} != {tuple(target_sd[clean_k].shape)})")
+            continue
+        compatible[clean_k] = tensor.to(device=target_sd[clean_k].device, dtype=target_sd[clean_k].dtype)
+
+    if not compatible:
+        raise ValueError(f"--init-decoder-weights matched 0 compatible tensors in {ckpt_path}")
+
+    incompat = decoder.load_state_dict(compatible, strict=False)
+    matched = sorted(compatible.keys())
+    missing = sorted(incompat.missing_keys)
+    print(
+        f"[init-decoder] Loaded {len(matched)} compatible tensors from {ckpt_path} "
+        f"(missing={len(missing)}, skipped_head_or_unexpected={len(skipped_head_or_unexpected)}, "
+        f"skipped_shape={len(skipped_shape)})",
+        flush=True,
+    )
+    if skipped_head_or_unexpected:
+        print(f"  skipped (head/unexpected): {skipped_head_or_unexpected[:10]}", flush=True)
+    if skipped_shape:
+        print(f"  skipped (shape mismatch): {skipped_shape[:10]}", flush=True)
+    return {
+        "matched": matched,
+        "missing": missing,
+        "skipped_head_or_unexpected": sorted(skipped_head_or_unexpected),
+        "skipped_shape": sorted(skipped_shape),
+    }
+
+
 class OnlineVideoItem:
     """Individual sample item streamed from an online video dataset."""
 
@@ -691,6 +954,7 @@ class OnlineVideoItem:
         "frame_index",
         "context",
         "sample_weight",
+        "history_states",
     )
 
     def __init__(
@@ -703,6 +967,7 @@ class OnlineVideoItem:
         episode_index: int,
         frame_index: int,
         sample_weight: float = 1.0,
+        history_states: Tensor | None = None,
     ) -> None:
         self.rgb = rgb
         self.state = state
@@ -713,6 +978,7 @@ class OnlineVideoItem:
         self.frame_index = frame_index
         self.context: Tensor | None = None
         self.sample_weight = float(sample_weight)
+        self.history_states = history_states
 
 
 def joints_to_cartesian(joints: torch.Tensor, kin: Any) -> torch.Tensor:
@@ -794,9 +1060,12 @@ class OnlineVideoDataset(torch.utils.data.Dataset[OnlineVideoItem]):
         history_max_stride: int = 0,
         history_jitter_frames: int = 0,
         static_history_prob: float = 0.0,
+        history_offsets: Sequence[int] | None = None,
+        history_dropout_prob: float = 0.0,
         critical_weight: float = 1.0,
         idle_weight: float = 1.0,
         state_feature_groups: str = "pos",
+        skip_video_preload: bool = False,
     ) -> None:
         self.repo_id = repo_id
         self.root = Path(root).expanduser().resolve() if root is not None else None
@@ -804,12 +1073,16 @@ class OnlineVideoDataset(torch.utils.data.Dataset[OnlineVideoItem]):
         self.stride = stride
         self.contract = contract
         self.ram_headroom_gb = ram_headroom_gb
-        self.history_size = int(history_size)
+        self.history_offsets: tuple[int, ...] | None = parse_history_offsets(history_offsets)
+        self.history_size = (
+            len(self.history_offsets) if self.history_offsets is not None else int(history_size)
+        )
         self.history_stride = max(1, int(history_stride))
         self.history_min_stride = max(0, int(history_min_stride))
         self.history_max_stride = max(0, int(history_max_stride))
         self.history_jitter_frames = max(0, int(history_jitter_frames))
         self.static_history_prob = float(static_history_prob)
+        self.history_dropout_prob = float(history_dropout_prob)
         self.critical_weight = float(critical_weight)
         self.idle_weight = float(idle_weight)
         self.state_feature_groups = str(state_feature_groups)
@@ -822,21 +1095,30 @@ class OnlineVideoDataset(torch.utils.data.Dataset[OnlineVideoItem]):
             "stride": stride,
             "episodes": list(self.episodes),
         }
+        if self.history_offsets is not None:
+            self.payload["history_offsets"] = list(self.history_offsets)
 
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
         ds_delta_timestamps = dict(self.contract.delta_timestamps())
-        cam_offsets = [
-            -(self.history_size - 1 - k) * self.history_stride for k in range(self.history_size)
-        ]
-        if (self.history_size != 5 or self.history_stride != 1) and self.contract.camera_key in ds_delta_timestamps:
+        if self.history_offsets is not None:
+            cam_offsets = list(self.history_offsets)
+        else:
+            cam_offsets = [
+                -(self.history_size - 1 - k) * self.history_stride for k in range(self.history_size)
+            ]
+        if (
+            self.history_offsets is not None or self.history_size != 5 or self.history_stride != 1
+        ) and self.contract.camera_key in ds_delta_timestamps:
             step_s = 1.0 / float(self.contract.fps)
-            ds_delta_timestamps[self.contract.camera_key] = [round(offset * step_s, 6) for offset in cam_offsets]
+            ds_delta_timestamps[self.contract.camera_key] = [
+                round(offset * step_s, 6) for offset in cam_offsets
+            ]
 
         self.lerobot_ds = LeRobotDataset(
             self.repo_id,
             root=str(self.root) if self.root is not None else None,
-            revision=revision,
+            revision=None if self.root is not None else revision,
             delta_timestamps=ds_delta_timestamps,
             episodes=list(self.episodes),
             return_uint8=True,
@@ -861,16 +1143,20 @@ class OnlineVideoDataset(torch.utils.data.Dataset[OnlineVideoItem]):
         self._tabular_preloaded = False
         self._ram_ep_frames: dict[int, Tensor] = {}
         self._ram_ep_frame_pos: dict[int, dict[int, int]] = {}
+        self._ram_ep_states: dict[int, Tensor] = {}
         self._ram_states: list[Tensor] = []
         self._ram_actions: list[Tensor] = []
         self._ram_paddings: list[Tensor] = []
         self._ram_sample_weights: list[float] = []
         self._ep_video_info: dict[int, tuple[Path, float, list[float]]] = {}
-        self._cam_delta_indices: list[int] = [
-            -(self.history_size - 1 - k) * self.history_stride for k in range(self.history_size)
-        ]
+        self._cam_delta_indices: list[int] = (
+            list(self.history_offsets)
+            if self.history_offsets is not None
+            else [-(self.history_size - 1 - k) * self.history_stride for k in range(self.history_size)]
+        )
         self._tolerance_s: float = 1e-4
         self._video_backend: str | None = None
+        self._skip_video_preload: bool = bool(skip_video_preload)
         self._maybe_preload_to_ram()
 
     @staticmethod
@@ -931,7 +1217,9 @@ class OnlineVideoDataset(torch.utils.data.Dataset[OnlineVideoItem]):
         self._video_backend = reader._video_backend
         hf_ds = reader.hf_dataset if reader.hf_dataset is not None else reader.load_and_activate()
         vid_key = self.contract.camera_key
-        if reader.delta_indices is not None and vid_key in reader.delta_indices:
+        if self.history_offsets is not None:
+            self._cam_delta_indices = list(self.history_offsets)
+        elif reader.delta_indices is not None and vid_key in reader.delta_indices:
             self._cam_delta_indices = list(reader.delta_indices[vid_key])[-self.history_size :]
 
         rel_indices = [local_idx for _, _, local_idx in self.index_map]
@@ -972,15 +1260,38 @@ class OnlineVideoDataset(torch.utils.data.Dataset[OnlineVideoItem]):
                     self._ram_sample_weights[item_pos] = float(w_val)
 
         ts_col_all = reader._column_view("timestamp")[list(range(len(hf_ds)))]["timestamp"]
+        state_col_all = reader._column_view(self.contract.state_key)[list(range(len(hf_ds)))][
+            self.contract.state_key
+        ]
         for ep in self.episodes:
             ep_meta = reader._meta.episodes[ep]
             ep_len = int(ep_meta["length"])
             start_rel = self.ep_starts[ep]
             query_ts = [float(t) for t in ts_col_all[start_rel : start_rel + ep_len]]
+            ep_st_raw = state_col_all[start_rel : start_rel + ep_len]
+            if isinstance(ep_st_raw, Tensor):
+                ep_st_t = ep_st_raw.to(dtype=torch.float32)
+            else:
+                ep_st_t = torch.stack(
+                    [
+                        s.to(dtype=torch.float32)
+                        if isinstance(s, Tensor)
+                        else torch.as_tensor(s, dtype=torch.float32)
+                        for s in ep_st_raw
+                    ],
+                    dim=0,
+                )
+            self._ram_ep_states[ep] = ep_st_t[:, :ACTION_DIM].contiguous()
             from_ts = float(ep_meta[f"videos/{vid_key}/from_timestamp"])
             video_path = reader.root / reader._meta.get_video_file_path(ep, vid_key)
             self._ep_video_info[ep] = (video_path, from_ts, query_ts)
         self._tabular_preloaded = True
+        if self._skip_video_preload:
+            print(
+                f"[OnlineVideoDataset] Tabular preloaded ({len(self._ram_states)} items) in {time.perf_counter() - t0:.1f}s; skipping raw RGB preload for streaming VAE latent precache.",
+                flush=True,
+            )
+            return
 
         sparse_windows = self.stride > len(self._cam_delta_indices)
         ep_needed_frames: dict[int, list[int]] = {}
@@ -1098,9 +1409,60 @@ class OnlineVideoDataset(torch.utils.data.Dataset[OnlineVideoItem]):
             frame_pos = self._ram_ep_frame_pos.get(ep)
             if frame_pos is not None:
                 ep_len = len(self._ep_video_info[ep][2])
-                win = [frame_pos[max(0, min(ep_len - 1, frame + d))] for d in self._cam_delta_indices]
+                raw_win = clamp_history_window_indices(frame, ep_len, self._cam_delta_indices)
+                win = [frame_pos[w] for w in raw_win]
             else:
                 ep_len = ep_frames.shape[0]
+                if self.history_offsets is not None:
+                    raw_win = clamp_history_window_indices(
+                        frame,
+                        ep_len,
+                        self.history_offsets,
+                        jitter_frames=self.history_jitter_frames,
+                        static_prob=self.static_history_prob,
+                    )
+                else:
+                    raw_win = sample_history_window_indices(
+                        frame=frame,
+                        ep_len=ep_len,
+                        history_size=self.history_size,
+                        base_stride=self.history_stride,
+                        min_stride=self.history_min_stride,
+                        max_stride=self.history_max_stride,
+                        jitter_frames=self.history_jitter_frames,
+                        static_prob=self.static_history_prob,
+                    )
+                win = raw_win
+            camera = ep_frames[win]
+            hist_states = self._ram_ep_states[ep][raw_win] if ep in self._ram_ep_states else None
+            w_sample = self._ram_sample_weights[idx] if self._ram_sample_weights else 1.0
+            return OnlineVideoItem(
+                rgb=camera,
+                state=self._ram_states[idx],
+                action=self._ram_actions[idx],
+                action_is_pad=self._ram_paddings[idx],
+                sample_id=sample_id,
+                episode_index=ep,
+                frame_index=frame,
+                sample_weight=w_sample,
+                history_states=hist_states,
+            )
+
+        if self._tabular_preloaded and ep in self._ep_video_info:
+            from lerobot.datasets.utils import shift_timestamps
+            from lerobot.datasets.video_utils import decode_video_frames
+
+            video_path, from_ts, ep_ts = self._ep_video_info[ep]
+            ep_len = len(ep_ts)
+            if self.history_offsets is not None:
+                win = clamp_history_window_indices(
+                    frame,
+                    ep_len,
+                    self.history_offsets,
+                    jitter_frames=self.history_jitter_frames,
+                    static_prob=self.static_history_prob,
+                )
+            else:
                 win = sample_history_window_indices(
                     frame=frame,
                     ep_len=ep_len,
@@ -1111,35 +1473,6 @@ class OnlineVideoDataset(torch.utils.data.Dataset[OnlineVideoItem]):
                     jitter_frames=self.history_jitter_frames,
                     static_prob=self.static_history_prob,
                 )
-            camera = ep_frames[win]
-            w_sample = self._ram_sample_weights[idx] if self._ram_sample_weights else 1.0
-            return OnlineVideoItem(
-                rgb=camera,
-                state=self._ram_states[idx],
-                action=self._ram_actions[idx],
-                action_is_pad=self._ram_paddings[idx],
-                sample_id=sample_id,
-                episode_index=ep,
-                frame_index=frame,
-                sample_weight=w_sample,
-            )
-
-        if self._tabular_preloaded and ep in self._ep_video_info:
-            from lerobot.datasets.utils import shift_timestamps
-            from lerobot.datasets.video_utils import decode_video_frames
-
-            video_path, from_ts, ep_ts = self._ep_video_info[ep]
-            ep_len = len(ep_ts)
-            win = sample_history_window_indices(
-                frame=frame,
-                ep_len=ep_len,
-                history_size=self.history_size,
-                base_stride=self.history_stride,
-                min_stride=self.history_min_stride,
-                max_stride=self.history_max_stride,
-                jitter_frames=self.history_jitter_frames,
-                static_prob=self.static_history_prob,
-            )
             win_ts = shift_timestamps([ep_ts[w] for w in win], from_ts)
             camera = decode_video_frames(
                 video_path,
@@ -1148,6 +1481,7 @@ class OnlineVideoDataset(torch.utils.data.Dataset[OnlineVideoItem]):
                 self._video_backend,
                 return_uint8=True,
             ).squeeze(0)
+            hist_states = self._ram_ep_states[ep][win] if ep in self._ram_ep_states else None
             w_sample = self._ram_sample_weights[idx] if self._ram_sample_weights else 1.0
             return OnlineVideoItem(
                 rgb=camera,
@@ -1158,11 +1492,14 @@ class OnlineVideoDataset(torch.utils.data.Dataset[OnlineVideoItem]):
                 episode_index=ep,
                 frame_index=frame,
                 sample_weight=w_sample,
+                history_states=hist_states,
             )
 
         sample = self.lerobot_ds[local_idx]
         camera = sample[self.contract.camera_key]
-        state = slice_state_features(sample[self.contract.state_key].squeeze(0).contiguous(), self.state_feature_groups)
+        state = slice_state_features(
+            sample[self.contract.state_key].squeeze(0).contiguous(), self.state_feature_groups
+        )
         action = sample[self.contract.action_key].contiguous()
         action_is_pad = sample[f"{self.contract.action_key}_is_pad"].contiguous()
 
@@ -1234,6 +1571,22 @@ def augment_temporal_window_gpu(
     return torch.stack(out, dim=0)
 
 
+_TARGET_IMAGE_HW: tuple[int, int] | None = None
+
+
+def _resize_bcthw_if_needed(x: Tensor) -> Tensor:
+    """Bilinearly resize [B, C, T, H, W] on GPU when --image-height/--image-width differs from native."""
+    if _TARGET_IMAGE_HW is None:
+        return x
+    tgt_h, tgt_w = _TARGET_IMAGE_HW
+    if x.shape[-2] == tgt_h and x.shape[-1] == tgt_w:
+        return x
+    b, c, t, h, w = x.shape
+    flat = x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
+    resized = F.interpolate(flat, size=(tgt_h, tgt_w), mode="bilinear", align_corners=False)
+    return resized.reshape(b, t, c, tgt_h, tgt_w).permute(0, 2, 1, 3, 4).contiguous()
+
+
 def physics_augment_temporal_window_gpu(
     batch_frames: Tensor,
     *,
@@ -1241,52 +1594,49 @@ def physics_augment_temporal_window_gpu(
     p_shadow: float = 0.5,
     gamma_range: tuple[float, float] = (0.90, 1.10),
 ) -> Tensor:
-    out: list[Tensor] = []
-    b_size, t_size, c_size, h_size, w_size = batch_frames.shape
+    """Vectorized batched GPU physics augmentation: [B, T, C, H, W] -> [B, C, T, H, W] in [0, 1]."""
+    b_size, t_size, _c, h_size, w_size = batch_frames.shape
     device = batch_frames.device
+    x = (
+        batch_frames.float().mul_(1.0 / 255.0)
+        if batch_frames.dtype == torch.uint8
+        else batch_frames.float().clone()
+    )
+    # [B, T, C, H, W] -> [B, C, T, H, W]
+    x = _resize_bcthw_if_needed(x.permute(0, 2, 1, 3, 4).contiguous())
+    _h_size, w_size = int(x.shape[-2]), int(x.shape[-1])
 
-    for i in range(b_size):
-        x = (
-            batch_frames[i].float() / 255.0
-            if batch_frames[i].dtype == torch.uint8
-            else batch_frames[i].clone()
-        )
+    # 1. Planckian Illuminant Jitter (vectorized across B, zero CPU-GPU syncs)
+    temp = torch.empty((b_size,), device=device, dtype=x.dtype).uniform_(temp_range[0], temp_range[1])
+    scale = torch.stack([1.0 + temp, 1.0 - 0.2 * temp, 1.0 - temp], dim=1).view(b_size, 3, 1, 1, 1)
+    x = x * scale
 
-        # 1. Planckian Illuminant Jitter (color temperature shift along Planckian locus)
-        temp = random.uniform(temp_range[0], temp_range[1])
-        scale = torch.tensor(
-            [1.0 + temp, 1.0 - 0.2 * temp, 1.0 - temp],
-            device=device,
-            dtype=x.dtype,
-        ).view(1, 3, 1, 1)
-        x = x * scale
+    # 2. Smooth Cast Shadow (vectorized across B)
+    if p_shadow > 0.0:
+        has_shadow = (torch.rand((b_size,), device=device) < p_shadow).view(b_size, 1, 1)
+        opacity = torch.empty((b_size, 1, 1), device=device, dtype=x.dtype).uniform_(0.20, 0.35)
+        x_start = torch.randint(0, max(1, w_size // 3), (b_size, 1, 1), device=device)
+        x_end = torch.randint(w_size // 2, w_size + 1, (b_size, 1, 1), device=device)
+        # Build mask at 1/16 width then bilinear-smooth in one batched call
+        w_lo = max(2, w_size // 16)
+        cols_lo = (torch.arange(w_lo, device=device) * (w_size / float(w_lo))).view(1, 1, w_lo)
+        in_shadow = has_shadow & (cols_lo >= x_start) & (cols_lo < x_end)
+        mask_lo = torch.where(in_shadow, 1.0 - opacity, torch.ones((1, 1, 1), device=device, dtype=x.dtype))
+        mask_w = F.interpolate(mask_lo.unsqueeze(1), size=(1, w_size), mode="bilinear", align_corners=False)
+        x = x * mask_w.view(b_size, 1, 1, 1, w_size)
 
-        # 2. Smooth Cast Shadow (p=0.5)
-        if random.random() < p_shadow:
-            opacity = random.uniform(0.20, 0.35)
-            x_start = random.randint(0, w_size // 3)
-            x_end = random.randint(w_size // 2, w_size)
-
-            mask = torch.ones((1, 1, h_size, w_size), device=device, dtype=x.dtype)
-            mask[:, :, :, x_start:x_end] = 1.0 - opacity
-            down = F.avg_pool2d(mask, kernel_size=16, stride=16)
-            mask = F.interpolate(down, size=(h_size, w_size), mode="bilinear", align_corners=False)
-            x = x * mask
-
-        # 3. Gamma / Auto-Exposure Variation
-        gamma = random.uniform(gamma_range[0], gamma_range[1])
-        x = torch.pow(torch.clamp(x, 1e-4, 1.0), gamma)
-
-        x_clamped = torch.clamp(x, 0.0, 1.0)
-        out.append(x_clamped.permute(1, 0, 2, 3))
-
-    return torch.stack(out, dim=0)
+    # 3. Gamma / Auto-Exposure Variation (vectorized across B)
+    gamma = torch.empty((b_size, 1, 1, 1, 1), device=device, dtype=x.dtype).uniform_(
+        gamma_range[0], gamma_range[1]
+    )
+    x = torch.pow(torch.clamp(x, 1e-4, 1.0), gamma)
+    return torch.clamp(x, 0.0, 1.0)
 
 
 def unaugmented_temporal_window_gpu(batch_frames: Tensor) -> Tensor:
     """Format unaugmented frames [B, T, C, H, W] -> [B, 3, T, H, W] in [0, 1] on CUDA."""
     x = batch_frames.float() / 255.0 if batch_frames.dtype == torch.uint8 else batch_frames
-    return torch.clamp(x.permute(0, 2, 1, 3, 4), 0.0, 1.0)
+    return torch.clamp(_resize_bcthw_if_needed(x.permute(0, 2, 1, 3, 4)), 0.0, 1.0)
 
 
 def compute_online_training_normalizer(
@@ -1303,11 +1653,17 @@ def compute_online_training_normalizer(
 
     # Iterate with stride to sample states and actions representative of the split
     sample_stride = max(1, len(train_dataset) // 2000)
-    for idx in range(0, len(train_dataset), sample_stride):
-        item = train_dataset[idx]
-        states.append(item.state)
-        actions.append(item.action)
-        paddings.append(item.action_is_pad)
+    if getattr(train_dataset, "_tabular_preloaded", False):
+        for idx in range(0, len(train_dataset), sample_stride):
+            states.append(train_dataset._ram_states[idx])
+            actions.append(train_dataset._ram_actions[idx])
+            paddings.append(train_dataset._ram_paddings[idx])
+    else:
+        for idx in range(0, len(train_dataset), sample_stride):
+            item = train_dataset[idx]
+            states.append(item.state)
+            actions.append(item.action)
+            paddings.append(item.action_is_pad)
 
     all_states = torch.stack(states, dim=0)
     all_actions = torch.stack(actions, dim=0)
@@ -1353,6 +1709,13 @@ def build_synthetic_tiny_decoder(
     input_channels: int,
     normalizer: SmolVLANormalizer | None = None,
     device: str | torch.device = "cpu",
+    *,
+    num_visual_layers: int = 1,
+    use_visual_attn_res: bool = False,
+    history_pose_dim: int = 0,
+    history_offsets: Sequence[int] | None = None,
+    history_fps: float = 30.0,
+    enable_state_pred_head: bool = False,
 ) -> SmolExpertActionDecoder:
     """Build a fast, lightweight SmolExpertActionDecoder for testing and explicit CPU dry-runs."""
 
@@ -1402,8 +1765,98 @@ def build_synthetic_tiny_decoder(
         input_channels=input_channels,
         max_action_dim=32,
         max_state_dim=32,
+        num_visual_layers=num_visual_layers,
+        use_visual_attn_res=use_visual_attn_res,
+        history_pose_dim=history_pose_dim,
+        history_offsets=tuple(history_offsets) if history_offsets is not None else None,
+        history_fps=history_fps,
+        enable_state_pred_head=enable_state_pred_head,
     )
     return decoder.to(device=device)
+
+
+def _accumulate_dir_cos_stats(
+    pred: Tensor,
+    tgt: Tensor,
+    is_pad: Tensor | None = None,
+    *,
+    moving_thresh_deg: float = 0.5,
+) -> tuple[float, int]:
+    """Return ``(sum_cos, count_moving)`` for 10-step 5-D arm velocity cosine similarity."""
+    arm_dim = min(5, int(pred.shape[-1]), int(tgt.shape[-1]))
+    horizon = min(int(pred.shape[1]), int(tgt.shape[1]))
+    steps = min(10, horizon - 1)
+    if steps <= 0 or arm_dim <= 0 or int(pred.shape[0]) == 0:
+        return 0.0, 0
+    pred_vel = (pred[:, 1 : 1 + steps, :arm_dim] - pred[:, 0:steps, :arm_dim]).float()
+    gt_vel = (tgt[:, 1 : 1 + steps, :arm_dim] - tgt[:, 0:steps, :arm_dim]).float()
+    if is_pad is not None:
+        valid = (~is_pad[:, 1 : 1 + steps].to(device=pred.device, dtype=torch.bool)).unsqueeze(-1).float()
+        pred_vel = pred_vel * valid
+        gt_vel = gt_vel * valid
+    pred_flat = pred_vel.reshape(pred_vel.shape[0], -1)
+    gt_flat = gt_vel.reshape(gt_vel.shape[0], -1)
+    gt_norm = gt_flat.norm(dim=-1)
+    moving = gt_norm > float(moving_thresh_deg)
+    n_moving = int(moving.sum().item())
+    if n_moving == 0:
+        return 0.0, 0
+    pred_m = pred_flat[moving]
+    gt_m = gt_flat[moving]
+    pred_norm = pred_m.norm(dim=-1)
+    dot = (pred_m * gt_m).sum(dim=-1)
+    cos = dot / (pred_norm * gt_norm[moving]).clamp_min(1e-8)
+    return float(cos.sum().item()), n_moving
+
+
+def compute_val_dir_cos(
+    pred: Tensor,
+    tgt: Tensor,
+    is_pad: Tensor | None = None,
+    *,
+    moving_thresh_deg: float = 0.5,
+) -> float:
+    """Mean cosine similarity of 10-step 5-D arm velocities over moving anchors."""
+    cos_sum, count = _accumulate_dir_cos_stats(pred, tgt, is_pad, moving_thresh_deg=moving_thresh_deg)
+    return float(cos_sum / count) if count > 0 else 0.0
+
+
+def _parse_sorted_int_list(spec: str) -> list[int]:
+    if not spec.strip():
+        return []
+    return sorted({int(tok.strip()) for tok in spec.split(",") if tok.strip()})
+
+
+def _parse_sorted_float_list(spec: str) -> list[float]:
+    if not spec.strip():
+        return []
+    return sorted({float(tok.strip()) for tok in spec.split(",") if tok.strip()})
+
+
+def _resolve_backbone_tap_layers(args: argparse.Namespace) -> tuple[int, ...]:
+    raw = str(getattr(args, "backbone_tap_layers", "") or "").strip()
+    if raw:
+        layers = tuple(int(tok.strip()) for tok in raw.split(",") if tok.strip())
+        if layers:
+            return layers
+    primary = int(getattr(args, "backbone_layer", 20))
+    if bool(getattr(args, "use_visual_attn_res", False)):
+        if primary >= 20:
+            return (primary - 10, primary - 5, primary)
+        return tuple(sorted({max(1, primary // 2), max(1, (3 * primary) // 4), primary}))
+    return (primary,)
+
+
+def _extract_tapped_context(
+    tapped: dict[int, Tensor],
+    tap_layers: tuple[int, ...],
+    *,
+    use_visual_attn_res: bool,
+    device: torch.device,
+) -> Tensor:
+    if use_visual_attn_res and len(tap_layers) > 1:
+        return torch.stack([tapped[lyr] for lyr in tap_layers], dim=1).to(device=device)
+    return tapped[tap_layers[-1]].to(device=device)
 
 
 @torch.no_grad()
@@ -1416,6 +1869,7 @@ def evaluate_validation(
     num_steps: int = 10,
     seed: int = 42,
     val_flow_num_t: int = 1,
+    val_m_samples: int = 1,
     extractor: Any | None = None,
     kinematics: Any | None = None,
 ) -> dict[str, Any]:
@@ -1479,6 +1933,12 @@ def evaluate_validation(
         flow_total = 0.0
         flow_tokens = 0
         total_cart_pos_err_mm = 0.0
+        dir_cos_sum = 0.0
+        dir_cos_count = 0
+        m_samples = max(1, int(val_m_samples))
+        preds_multi_all: list[Tensor] = []
+        tgts_multi_all: list[Tensor] = []
+        pads_multi_all: list[Tensor] = []
 
         max_action_dim = decoder.max_action_dim
         dtype = (
@@ -1528,8 +1988,14 @@ def evaluate_validation(
                             device=device, non_blocking=True
                         )
                         tap_b = extractor.forward_transformer_blocks(lat_b)
-                        lyr_k = next(iter(tap_b.keys()))
-                        contexts = tap_b[lyr_k].to(device=device)
+                        ext_layers = tuple(getattr(getattr(extractor, "config", None), "hidden_layers", ()))
+                        if getattr(decoder, "use_visual_attn_res", False) and len(ext_layers) > 1:
+                            contexts = torch.stack([tap_b[lyr] for lyr in ext_layers], dim=1).to(
+                                device=device
+                            )
+                        else:
+                            lyr_k = ext_layers[-1] if ext_layers else next(iter(tap_b.keys()))
+                            contexts = tap_b[lyr_k].to(device=device)
                 else:
                     raw_rgb = torch.stack(
                         [item.rgb.to(device=device, non_blocking=True) for item in batch_items]
@@ -1543,8 +2009,16 @@ def evaluate_validation(
                             for b_item, lat_t in zip(batch_items, lat_b, strict=False):
                                 val_lat_cache[b_item.sample_id] = lat_t.detach().cpu()
                             tap_b = extractor.forward_transformer_blocks(lat_b)
-                            lyr_k = next(iter(tap_b.keys()))
-                            contexts = tap_b[lyr_k].to(device=device)
+                            ext_layers = tuple(
+                                getattr(getattr(extractor, "config", None), "hidden_layers", ())
+                            )
+                            if getattr(decoder, "use_visual_attn_res", False) and len(ext_layers) > 1:
+                                contexts = torch.stack([tap_b[lyr] for lyr in ext_layers], dim=1).to(
+                                    device=device
+                                )
+                            else:
+                                lyr_k = ext_layers[-1] if ext_layers else next(iter(tap_b.keys()))
+                                contexts = tap_b[lyr_k].to(device=device)
                         else:
                             extracted_eval = []
                             for b_i in range(rgb_in.shape[0]):
@@ -1561,19 +2035,23 @@ def evaluate_validation(
             paddings = torch.stack([item.action_is_pad for item in batch_items]).to(
                 device=device, dtype=torch.bool
             )
-
-            # 1. Deterministic per-sample seeded noise generation (Stable across reorder and batching)
-            sample_noises = []
-            for item in batch_items:
-                # Noise seed isolated per dataset_id + sample_id
-                s_seed = stable_sample_seed(dataset_id, item.sample_id, seed, offset=0)
-                gen_noise = torch.Generator(device=device).manual_seed(s_seed)
-                n = torch.randn(
-                    (1, ACTION_HORIZON, max_action_dim), device=device, dtype=dtype, generator=gen_noise
+            val_history_poses: Tensor | None = None
+            val_history_rel_times: Tensor | None = None
+            if (
+                getattr(decoder, "history_pose_dim", 0) > 0
+                and getattr(batch_items[0], "history_states", None) is not None
+            ):
+                val_history_poses = torch.stack([item.history_states for item in batch_items]).to(
+                    device=device, dtype=torch.float32
                 )
-                sample_noises.append(n)
-
-            noise = torch.cat(sample_noises, dim=0)
+                offs = getattr(decoder, "history_offsets", ()) or tuple(
+                    getattr(val_dataset, "_cam_delta_indices", ())
+                )
+                if offs and len(offs) == val_history_poses.shape[1]:
+                    fps_h = float(getattr(decoder, "history_fps", 30.0) or 30.0)
+                    val_history_rel_times = torch.tensor(
+                        [float(o) / fps_h for o in offs], device=device, dtype=torch.float32
+                    )
 
             use_delta = bool(getattr(decoder, "_delta_actions", False))
             if kinematics is not None:
@@ -1586,34 +2064,74 @@ def evaluate_validation(
                 actions = actions.clone()
                 actions[:, :, :5] = actions[:, :, :5] - states[:, None, :5]
 
-            # 2. Action sampling with explicit noise
-            pred_actions = decoder.sample_actions(states, contexts, noise=noise, num_steps=num_steps)
-
-            # 3. Masked error accumulation
+            # 1-2. Deterministic per-sample seeded noise + action sampling (reuses contexts across M draws)
             valid = (~paddings).unsqueeze(-1)  # [B, 30, 1]
             valid_b = valid.squeeze(-1)  # [B, 30]
+            batch_preds_m: list[Tensor] = []
+            tgt_for_dir: Tensor | None = None
 
-            if kinematics is not None:
-                cart_pos_err = torch.norm(pred_actions[..., :3] - actions[..., :3], dim=-1) * 1000.0
-                total_cart_pos_err_mm += float((cart_pos_err * valid_b).sum().item())
-                pred_joint_actions = cartesian_to_joints_ik(true_joint_states, pred_actions, kinematics)
-                squared_err = (pred_joint_actions.double() - true_joint_actions.double()).square() * valid
-            elif use_delta:
-                pred_abs = pred_actions.clone()
-                pred_abs[:, :, :5] = pred_abs[:, :, :5] + states[:, None, :5]
-                squared_err = (pred_abs.double() - true_abs_actions.double()).square() * valid  # [B, 30, 6]
-            else:
-                squared_err = (pred_actions.double() - actions.double()).square() * valid  # [B, 30, 6]
+            for m_idx in range(m_samples):
+                noise_offset = 0 if m_idx == 0 else (500_000 + m_idx * 1000)
+                sample_noises = []
+                for item in batch_items:
+                    s_seed = stable_sample_seed(dataset_id, item.sample_id, seed, offset=noise_offset)
+                    gen_noise = torch.Generator(device=device).manual_seed(s_seed)
+                    n = torch.randn(
+                        (1, ACTION_HORIZON, max_action_dim), device=device, dtype=dtype, generator=gen_noise
+                    )
+                    sample_noises.append(n)
+                noise = torch.cat(sample_noises, dim=0)
 
-            squared_by_joint += squared_err.sum(dim=(0, 1))
-            batch_valid_tokens = int(valid_b.sum().item())
-            valid_tokens_count += batch_valid_tokens
+                pred_actions = decoder.sample_actions(
+                    states,
+                    contexts,
+                    noise=noise,
+                    num_steps=num_steps,
+                    history_poses=val_history_poses,
+                    history_rel_times=val_history_rel_times,
+                )
 
-            # Step-by-step horizons for first 5 steps
-            for h in range(5):
-                vh = valid_b[:, h : h + 1].unsqueeze(-1)
-                prefix_squared_by_step[h] += (squared_err[:, h : h + 1] * vh).sum(dim=(0, 1))
-                prefix_tokens_by_step[h] += int(vh.sum().item())
+                if kinematics is not None:
+                    pred_joint_actions = cartesian_to_joints_ik(true_joint_states, pred_actions, kinematics)
+                    pred_for_dir = pred_joint_actions
+                    tgt_for_dir = true_joint_actions
+                elif use_delta:
+                    pred_abs = pred_actions.clone()
+                    pred_abs[:, :, :5] = pred_abs[:, :, :5] + states[:, None, :5]
+                    pred_for_dir = pred_abs
+                    tgt_for_dir = true_abs_actions
+                else:
+                    pred_for_dir = pred_actions
+                    tgt_for_dir = actions
+
+                if m_samples > 1:
+                    batch_preds_m.append(pred_for_dir.detach().float().cpu())
+
+                if m_idx == 0:
+                    if kinematics is not None:
+                        cart_pos_err = torch.norm(pred_actions[..., :3] - actions[..., :3], dim=-1) * 1000.0
+                        total_cart_pos_err_mm += float((cart_pos_err * valid_b).sum().item())
+                    squared_err = (pred_for_dir.double() - tgt_for_dir.double()).square() * valid
+                    b_cos_sum, b_cos_cnt = _accumulate_dir_cos_stats(
+                        pred_for_dir, tgt_for_dir, paddings, moving_thresh_deg=0.5
+                    )
+                    dir_cos_sum += b_cos_sum
+                    dir_cos_count += b_cos_cnt
+
+                    squared_by_joint += squared_err.sum(dim=(0, 1))
+                    batch_valid_tokens = int(valid_b.sum().item())
+                    valid_tokens_count += batch_valid_tokens
+
+                    # Step-by-step horizons for first 5 steps
+                    for h in range(5):
+                        vh = valid_b[:, h : h + 1].unsqueeze(-1)
+                        prefix_squared_by_step[h] += (squared_err[:, h : h + 1] * vh).sum(dim=(0, 1))
+                        prefix_tokens_by_step[h] += int(vh.sum().item())
+
+            if m_samples > 1 and tgt_for_dir is not None:
+                preds_multi_all.append(torch.stack(batch_preds_m, dim=1))
+                tgts_multi_all.append(tgt_for_dir.detach().float().cpu())
+                pads_multi_all.append(paddings.detach().cpu())
 
             # 4. Explicit Flow-matching loss computation (optionally stratified across K deterministic t)
             num_t_samples = max(int(val_flow_num_t), 1)
@@ -1645,6 +2163,8 @@ def evaluate_validation(
                     t=t_tensor,
                     epsilon=epsilon_tensor,
                     action_is_pad=paddings,
+                    history_poses=val_history_poses,
+                    history_rel_times=val_history_rel_times,
                 )
                 flow_total += float(flow_loss.float().item()) * max(batch_valid_tokens, 1)
                 flow_tokens += max(batch_valid_tokens, 1)
@@ -1698,6 +2218,7 @@ def evaluate_validation(
         else agg_rmse
     )
 
+    val_dir_cos = float(dir_cos_sum / dir_cos_count) if dir_cos_count > 0 else 0.0
     res = {
         "val_rmse": agg_rmse,
         "val_h1": h1_rmse,
@@ -1705,6 +2226,7 @@ def evaluate_validation(
         "val_first5_pooled_rmse": pooled_first5_rmse,
         "arm_rmse_deg": arm_rmse_deg,
         "gripper_rmse": gripper_rmse,
+        "val_dir_cos": val_dir_cos,
         "val_flow_loss": flow_total / max(flow_tokens, 1),
         "per_joint_rmse_deg": [float(v) for v in per_joint_rmse],
         "per_joint_units": ["degrees", "degrees", "degrees", "degrees", "degrees", "range_0_100"],
@@ -1715,24 +2237,56 @@ def evaluate_validation(
     }
     if kinematics is not None:
         res["cart_pos_mm"] = total_cart_pos_err_mm / max(valid_tokens_count, 1)
+    if m_samples > 1 and preds_multi_all:
+        q_prof = compute_dircos_quantile_profile(
+            torch.cat(preds_multi_all, dim=0),
+            torch.cat(tgts_multi_all, dim=0),
+            torch.cat(pads_multi_all, dim=0),
+        )
+        res.update(
+            {
+                "val_m_samples": int(m_samples),
+                "val_dir_cos_mean_m": float(q_prof["val_dir_cos_mean_m"]),
+                "val_speed_ratio": float(q_prof["val_speed_ratio"]),
+                "q_1m_dc_step": q_prof["q_1m_dc_step"],
+                "q_mse_exec": q_prof["q_mse_exec"],
+            }
+        )
     return res
 
 
 class EarlyStoppingTracker:
-    """Tracks validation performance and signals early stopping when patience runs out."""
+    """Tracks validation performance and signals early stopping when patience runs out.
 
-    def __init__(self, patience: int = 15, min_steps: int = 0, min_delta: float = 0.0) -> None:
+    Supports ``mode="min"`` (RMSE / flow loss) and ``mode="max"`` (``val_dir_cos``).
+    """
+
+    def __init__(
+        self,
+        patience: int = 15,
+        min_steps: int = 0,
+        min_delta: float = 0.0,
+        mode: str = "min",
+    ) -> None:
+        if mode not in ("min", "max"):
+            raise ValueError(f"EarlyStoppingTracker mode must be 'min' or 'max', got {mode!r}")
         self.patience = patience
         self.min_steps = min_steps
         self.min_delta = min_delta
-        self.best_metric = float("inf")
+        self.mode = mode
+        self.best_metric = float("inf") if mode == "min" else float("-inf")
         self.best_step = -1
         self.bad_evaluations = 0
         self.should_stop = False
 
     def update(self, metric: float, step: int) -> bool:
         """Update tracker with new validation metric. Returns True if metric improved."""
-        if metric < self.best_metric - self.min_delta:
+        improved = (
+            (metric < self.best_metric - self.min_delta)
+            if self.mode == "min"
+            else (metric > self.best_metric + self.min_delta)
+        )
+        if improved:
             self.best_metric = metric
             self.best_step = step
             self.bad_evaluations = 0
@@ -1809,6 +2363,22 @@ def parse_episodes(ep_str: str) -> tuple[int, ...]:
     return tuple(map(int, ep_str.split(",")))
 
 
+def _normalize_negative_list_args(argv: list[str] | None) -> list[str]:
+    """Allow ``--history-offsets "-150,-75,-30,-10,0"`` without argparse mistaking leading '-' for a flag."""
+    raw = list(sys.argv[1:]) if argv is None else list(argv)
+    out: list[str] = []
+    i = 0
+    while i < len(raw):
+        tok = raw[i]
+        if tok in ("--history-offsets", "--future-offsets") and i + 1 < len(raw):
+            out.append(f"{tok}={raw[i + 1]}")
+            i += 2
+        else:
+            out.append(tok)
+            i += 1
+    return out
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Train unified SmolExpert action decoder across Video Action Model backbones."
@@ -1850,6 +2420,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional path to LoRA weights safetensors for online backbone.",
     )
     parser.add_argument(
+        "--init-backbone-lora",
+        type=Path,
+        default=None,
+        help="Optional path to Stage-1 or Stage-2 pretrained backbone LoRA safetensors to initialize trainable Cosmos 3 LoRA.",
+    )
+    parser.add_argument(
+        "--init-decoder-weights",
+        type=Path,
+        default=None,
+        help="Optional path to Stage-2 pretrained decoder safetensors (loaded with strict=False, skipping state-pred head).",
+    )
+    parser.add_argument(
         "--backbone-lora-rank",
         type=int,
         default=None,
@@ -1885,9 +2467,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--history-size",
         type=int,
-        choices=[1, 3, 5],
+        choices=[1, 3, 5, 9, 13],
         default=5,
-        help="Number of input camera frames per observation window (1, 3, or 5; default: 5).",
+        help="Number of input camera frames per observation window (1, 3, 5, 9, or 13; default: 5).",
+    )
+    parser.add_argument(
+        "--image-height",
+        type=int,
+        default=480,
+        help="Target input image height for online video backbone (multiple of 32 for Cosmos 3; default: 480).",
+    )
+    parser.add_argument(
+        "--image-width",
+        type=int,
+        default=640,
+        help="Target input image width for online video backbone (multiple of 32 for Cosmos 3; default: 640).",
     )
     parser.add_argument(
         "--history-stride",
@@ -1918,6 +2512,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=0.0,
         help="Probability of replacing multi-frame history with repeated current frame (trains against rest-pose initiation failure).",
+    )
+    parser.add_argument(
+        "--history-offsets",
+        type=str,
+        default="",
+        help="Comma-separated logarithmic/multi-scale causal frame offsets ending at 0 (e.g. '-150,-75,-30,-10,0'). Overrides --history-size.",
+    )
+    parser.add_argument(
+        "--history-dropout-prob",
+        type=float,
+        default=0.0,
+        help="Probability during training of replacing past history poses history_states[:, :-1] with current pose history_states[:, -1:].",
+    )
+    parser.add_argument(
+        "--use-history-poses",
+        action="store_true",
+        default=False,
+        help="Enable zero-init per-frame past-pose conditioning (history_pose_proj) in SmolExpertActionDecoder.",
     )
     parser.add_argument(
         "--delta-actions",
@@ -1982,6 +2594,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Hidden layer index to tap from backbone (default: 20).",
     )
     parser.add_argument(
+        "--use-visual-attn-res",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable zero-init Cross-Layer Visual AttnRes across multiple Cosmos 3 tap layers in SmolExpert.",
+    )
+    parser.add_argument(
+        "--backbone-tap-layers",
+        type=str,
+        default="",
+        help="Comma-separated Cosmos 3 layer indices for Cross-Layer Visual AttnRes (e.g. '10,15,20').",
+    )
+    parser.add_argument(
         "--backbone-prompt",
         type=str,
         default="take cube out of box",
@@ -2018,10 +2642,114 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="High noise sigma for Cosmos 2B video backbone (default: 80.0).",
     )
     parser.add_argument(
+        "--compile-dit",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override torch.compile on Cosmos 3 DiT (default: True when frozen, False when LoRA unless forced).",
+    )
+    parser.add_argument(
+        "--triton-kernels",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Patch SmolExpert RMSNorm/SwiGLU/RoPE with fused Triton kernels on CUDA (default: True).",
+    )
+    parser.add_argument(
         "--compile-loss",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="torch.compile flow_matching_loss with mode='reduce-overhead' (CUDA graphs, default: True, 2.05x faster).",
+        help="torch.compile flow_matching_loss (default: True).",
+    )
+    parser.add_argument(
+        "--compile-mode",
+        type=str,
+        choices=("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"),
+        default="reduce-overhead",
+        help="torch.compile mode for flow_matching_loss (default: reduce-overhead).",
+    )
+    parser.add_argument(
+        "--num-flow-timesteps",
+        type=int,
+        default=1,
+        help="Number of stratified Beta(1.5,1.0) flow timesteps per observation (default: 1; e.g. 4 or 8).",
+    )
+    parser.add_argument(
+        "--use-ema",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Track power-law EMA shadow weights via _foreach_lerp_ for validation and checkpoint saving (default: False).",
+    )
+    parser.add_argument(
+        "--ema-max-decay",
+        type=float,
+        default=0.999,
+        help="Maximum decay for power-law EMA (default: 0.999).",
+    )
+    parser.add_argument(
+        "--precache-vae-latents",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Stream-encode K augmented passes through frozen WanVAE once (supports h=1 and h>1, e.g. h=9) and offload VAE during training (0 ms VAE/step).",
+    )
+    parser.add_argument(
+        "--vae-aug-passes",
+        type=int,
+        default=6,
+        help="Number of augmented passes for --precache-vae-latents (pass 0 clean, 1..K-1 GPU physics aug).",
+    )
+    parser.add_argument(
+        "--vae-cache-dir",
+        type=str,
+        default=str(_default_vam_cache_dir() / "vae_cache"),
+        help="Content-addressed disk cache directory for --precache-vae-latents ('none' to disable).",
+    )
+    parser.add_argument(
+        "--gpu-resident-latents",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep precached WanVAE latents / Stage-2 features directly on CUDA when < 5.5 GB (0 ms H2D); otherwise pin CPU memory.",
+    )
+    parser.add_argument(
+        "--dump-features-dir",
+        type=Path,
+        default=None,
+        help="Stage-1 Two-Stage Cosmos 3: run DiT forward-only and save [K, N, S_vis, D] bf16 adapted features + val features to this directory, then exit.",
+    )
+    parser.add_argument(
+        "--dump-aug-passes",
+        type=int,
+        default=4,
+        help="Number of augmented passes K to save when --dump-features-dir is set (default: 4).",
+    )
+    parser.add_argument(
+        "--cached-features-dir",
+        type=Path,
+        default=None,
+        help="Stage-2 Two-Stage Cosmos 3: train pure SmolExpert directly from dumped features without loading Cosmos 3 DiT/VAE.",
+    )
+    parser.add_argument(
+        "--feature-token-dropout",
+        type=float,
+        default=0.05,
+        help="Random visual token dropout probability during Stage-2 --cached-features-dir training (default: 0.05).",
+    )
+    parser.add_argument(
+        "--feature-jitter-std",
+        type=float,
+        default=0.01,
+        help="Additive Gaussian feature jitter std during Stage-2 --cached-features-dir training (default: 0.01).",
+    )
+    parser.add_argument(
+        "--optimizer",
+        type=str,
+        choices=("adamw", "muon"),
+        default="adamw",
+        help="Optimizer choice: 'adamw' (default) or 'muon' (5-step BF16 Newton-Schulz for 2D SmolExpert weights + AdamW for 1D/proj/LoRA).",
+    )
+    parser.add_argument(
+        "--muon-lr",
+        type=float,
+        default=None,
+        help="Optional LR override for Muon 2D weight groups (default: --lr with Moonlight RMS scaling).",
     )
     parser.add_argument(
         "--augment",
@@ -2223,11 +2951,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Early stopping patience in evaluations (default: 15).",
     )
     parser.add_argument(
+        "--min-delta",
+        type=float,
+        default=0.0,
+        help="Minimum improvement required to reset early-stopping patience (e.g. 0.005 for val_dir_cos).",
+    )
+    parser.add_argument(
         "--select-metric",
         type=str,
-        choices=("val_rmse", "val_flow_loss", "val_first5"),
-        default="val_rmse",
-        help="Validation metric used for best-checkpoint selection and early stopping (default: val_rmse).",
+        choices=("val_dir_cos", "val_dir_cos_minimax", "val_first5", "val_rmse", "val_flow_loss"),
+        default="val_dir_cos",
+        help="Validation metric used for best-checkpoint selection and early stopping (default: val_dir_cos).",
+    )
+    parser.add_argument(
+        "--val-m-samples",
+        type=int,
+        default=16,
+        help="Stochastic flow samples M per val anchor for --select-metric=val_dir_cos_minimax (default: 16).",
+    )
+    parser.add_argument(
+        "--minimax-tol",
+        type=float,
+        default=0.02,
+        help="Relative tolerance around minimax frontier for Quantile-Profile Minimax (default: 0.02).",
     )
     parser.add_argument(
         "--val-flow-num-t",
@@ -2287,12 +3033,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Last-weight save interval in optimizer steps; <=0 saves only at end.",
     )
     parser.add_argument(
+        "--save-samples",
+        type=str,
+        default="",
+        help="Comma-separated sample milestones (e.g. '50000,200000') saved to output_dir/samples_{M:07d}.",
+    )
+    parser.add_argument(
+        "--save-minutes",
+        type=str,
+        default="",
+        help="Comma-separated elapsed-minute milestones (e.g. '15,30') saved to output_dir/minutes_{T:02d}.",
+    )
+    parser.add_argument(
         "--max-train-seconds",
         type=float,
         default=None,
         help="Optional wall-clock training time limit in seconds; triggers clean final eval and save when reached.",
     )
-    args = parser.parse_args(argv)
+    norm_argv = _normalize_negative_list_args(argv)
+    args = parser.parse_args(norm_argv)
     if args.eval_run_dir is not None:
         allowed = {
             "--eval-run-dir",
@@ -2321,6 +3080,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if args.eval_only:
             parser.error("--eval-only requires --output-dir")
         args.output_dir = default_run_dir(Path(__file__).resolve().parents[2], "smolexpert")
+    try:
+        parsed_offs = parse_history_offsets(getattr(args, "history_offsets", ""))
+    except ValueError as exc:
+        parser.error(str(exc))
+    if parsed_offs is not None:
+        args.history_size = len(parsed_offs)
+    if args.init_backbone_lora is not None and args.backbone_lora_weights is None:
+        init_lora_p = Path(args.init_backbone_lora).expanduser()
+        if init_lora_p.is_file():
+            try:
+                rec = read_adapter_hyperparameters(init_lora_p)
+                if rec is not None:
+                    if args.backbone_lora_rank is None:
+                        args.backbone_lora_rank = rec[0]
+                    if args.backbone_lora_alpha is None:
+                        args.backbone_lora_alpha = rec[1]
+            except Exception:  # noqa: BLE001 - fall back to explicit/default rank/alpha
+                pass
     try:
         resolve_backbone_lora_hyperparameters(args)
     except (ValueError, FileNotFoundError) as exc:
@@ -2385,6 +3162,10 @@ def build_run_manifest(
             "num_steps": args.num_steps,
             "backbone": args.backbone,
             "context_transform_requested": args.context_transform,
+            "history_offsets": list(parse_history_offsets(getattr(args, "history_offsets", "")) or ()),
+            "use_history_poses": bool(getattr(args, "use_history_poses", False)),
+            "history_pose_dim": ACTION_DIM if bool(getattr(args, "use_history_poses", False)) else 0,
+            "history_dropout_prob": float(getattr(args, "history_dropout_prob", 0.0)),
         },
         "protocol": protocol,
         "datasets": datasets,
@@ -2751,13 +3532,687 @@ def evaluate_saved_run(cli: argparse.Namespace) -> int:
     return 0
 
 
+class _Stage2FeatureDataset:
+    """Lightweight in-memory dataset wrapper for Stage-2 cached Cosmos 3 features."""
+
+    def __init__(
+        self,
+        features: Tensor,
+        states: Tensor,
+        actions: Tensor,
+        action_is_pad: Tensor,
+        sample_ids: list[str],
+        *,
+        dataset_id: str,
+        manifest_path: Path,
+    ) -> None:
+        self.features = features
+        self.states = states
+        self.actions = actions
+        self.action_is_pad = action_is_pad
+        self.sample_ids = sample_ids
+        self.dataset_id = dataset_id
+        self.manifest_path = manifest_path
+        self.payload: dict[str, Any] = {"source": "stage2_cached_features", "repo_id": dataset_id}
+
+    def __len__(self) -> int:
+        return int(self.states.shape[0])
+
+    def __getitem__(self, idx: int) -> UnifiedCacheItem:
+        return UnifiedCacheItem(
+            sample_id=self.sample_ids[idx],
+            episode_index=0,
+            frame_index=idx,
+            context=self.features[idx],
+            state=self.states[idx],
+            action=self.actions[idx],
+            action_is_pad=self.action_is_pad[idx],
+        )
+
+
+@torch.no_grad()
+def dump_cosmos3_adapted_features(
+    args: argparse.Namespace,
+    *,
+    backbone_extractor: Any,
+    train_dataset: Any,
+    val_dataset: Any,
+    normalizer: SmolVLANormalizer,
+    device: torch.device,
+    pre_latents: Tensor | None,
+    train_eps: tuple[int, ...],
+    val_eps: tuple[int, ...],
+) -> None:
+    """Stage-1 Two-Stage Cosmos 3: run DiT forward-only and save [K, N, S_vis, D] bf16 features to disk."""
+    dump_dir = Path(args.dump_features_dir).expanduser().resolve()
+    dump_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    backbone_extractor.eval()
+
+    n_train = len(train_dataset)
+    n_val = len(val_dataset)
+    req_k = max(1, int(getattr(args, "dump_aug_passes", 4)))
+    dump_bs = max(int(args.batch_size), 16)
+
+    # Probe feature shape once
+    if pre_latents is not None:
+        k_passes = min(req_k, int(pre_latents.shape[0]))
+        with torch.amp.autocast(
+            device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
+        ):
+            probe_lat = pre_latents[0, :1].to(device=device, non_blocking=True)
+            probe_feat = backbone_extractor.forward_transformer_blocks(probe_lat)[args.backbone_layer]
+    else:
+        k_passes = req_k if args.augment else 1
+        item0 = train_dataset[0]
+        raw0 = item0.rgb.unsqueeze(0).to(device=device)
+        rgb0 = unaugmented_temporal_window_gpu(raw0)
+        with torch.amp.autocast(
+            device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
+        ):
+            if hasattr(backbone_extractor, "encode_latents") and hasattr(
+                backbone_extractor, "forward_transformer_blocks"
+            ):
+                lat0 = backbone_extractor.encode_latents(rgb0)
+                probe_feat = backbone_extractor.forward_transformer_blocks(lat0)[args.backbone_layer]
+            else:
+                probe_feat = backbone_extractor.extract(rgb_frames=rgb0).features
+
+    s_vis, d_feat = int(probe_feat.shape[1]), int(probe_feat.shape[2])
+    train_feat_shape = (k_passes, n_train, s_vis, d_feat)
+    train_gb = (k_passes * n_train * s_vis * d_feat * 2) / (1024**3)
+    print(
+        f"[two-stage] Dumping Stage-1 Cosmos 3 features to {dump_dir}: "
+        f"train={train_feat_shape} ({train_gb:.2f} GB bf16), val=({n_val}, {s_vis}, {d_feat})",
+        flush=True,
+    )
+
+    train_feats = torch.empty(train_feat_shape, dtype=torch.bfloat16, device="cpu")
+    for p_i in range(k_passes):
+        t_pass = time.perf_counter()
+        for s in range(0, n_train, dump_bs):
+            e = min(n_train, s + dump_bs)
+            with torch.amp.autocast(
+                device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
+            ):
+                if pre_latents is not None:
+                    lat_b = pre_latents[p_i, s:e].to(device=device, non_blocking=True)
+                    feat_b = backbone_extractor.forward_transformer_blocks(lat_b)[args.backbone_layer]
+                else:
+                    batch_items = [train_dataset[i] for i in range(s, e)]
+                    raw_rgb = torch.stack([it.rgb.to(device=device, non_blocking=True) for it in batch_items])
+                    if p_i == 0 or not args.augment:
+                        rgb_in = unaugmented_temporal_window_gpu(raw_rgb)
+                    elif getattr(args, "aug_strategy", "physics") == "physics":
+                        rgb_in = physics_augment_temporal_window_gpu(raw_rgb)
+                    else:
+                        rgb_in = augment_temporal_window_gpu(
+                            raw_rgb, spatial_crop=getattr(args, "spatial_crop", False)
+                        )
+                    if hasattr(backbone_extractor, "encode_latents") and hasattr(
+                        backbone_extractor, "forward_transformer_blocks"
+                    ):
+                        lat_b = backbone_extractor.encode_latents(rgb_in)
+                        feat_b = backbone_extractor.forward_transformer_blocks(lat_b)[args.backbone_layer]
+                    else:
+                        feat_b = torch.cat(
+                            [
+                                backbone_extractor.extract(rgb_frames=rgb_in[j : j + 1]).features
+                                for j in range(rgb_in.shape[0])
+                            ],
+                            dim=0,
+                        )
+            train_feats[p_i, s:e] = feat_b.to(dtype=torch.bfloat16).cpu()
+        print(
+            f"[two-stage] Dumped train pass {p_i + 1}/{k_passes} ({n_train} frames) in {time.perf_counter() - t_pass:.1f}s",
+            flush=True,
+        )
+
+    # Tabular train tensors
+    if getattr(train_dataset, "_tabular_preloaded", False):
+        tr_states = torch.stack(train_dataset._ram_states, dim=0).to(dtype=torch.float32).contiguous()
+        tr_actions = torch.stack(train_dataset._ram_actions, dim=0).to(dtype=torch.float32).contiguous()
+        tr_pad = torch.stack(train_dataset._ram_paddings, dim=0).to(dtype=torch.bool).contiguous()
+        tr_weights = torch.tensor(train_dataset._ram_sample_weights, dtype=torch.float32).contiguous()
+    else:
+        tr_items = [train_dataset[i] for i in range(n_train)]
+        tr_states = torch.stack([it.state for it in tr_items], dim=0).to(dtype=torch.float32).contiguous()
+        tr_actions = torch.stack([it.action for it in tr_items], dim=0).to(dtype=torch.float32).contiguous()
+        tr_pad = torch.stack([it.action_is_pad for it in tr_items], dim=0).to(dtype=torch.bool).contiguous()
+        tr_weights = torch.tensor(
+            [float(getattr(it, "sample_weight", 1.0)) for it in tr_items], dtype=torch.float32
+        ).contiguous()
+
+    # Dump validation features (clean pass 0)
+    val_feats = torch.empty((n_val, s_vis, d_feat), dtype=torch.bfloat16, device="cpu")
+    val_states_list: list[Tensor] = []
+    val_actions_list: list[Tensor] = []
+    val_pad_list: list[Tensor] = []
+    val_sample_ids: list[str] = []
+    for s in range(0, n_val, dump_bs):
+        e = min(n_val, s + dump_bs)
+        batch_items = [val_dataset[i] for i in range(s, e)]
+        for it in batch_items:
+            val_states_list.append(it.state.cpu().to(dtype=torch.float32))
+            val_actions_list.append(it.action.cpu().to(dtype=torch.float32))
+            val_pad_list.append(it.action_is_pad.cpu().to(dtype=torch.bool))
+            val_sample_ids.append(str(it.sample_id))
+        with torch.amp.autocast(
+            device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
+        ):
+            if batch_items[0].context is not None:
+                feat_v = torch.stack([it.context for it in batch_items]).to(dtype=torch.bfloat16)
+            else:
+                raw_rgb = torch.stack([it.rgb.to(device=device, non_blocking=True) for it in batch_items])
+                rgb_in = unaugmented_temporal_window_gpu(raw_rgb)
+                if hasattr(backbone_extractor, "encode_latents") and hasattr(
+                    backbone_extractor, "forward_transformer_blocks"
+                ):
+                    lat_v = backbone_extractor.encode_latents(rgb_in)
+                    feat_v = backbone_extractor.forward_transformer_blocks(lat_v)[args.backbone_layer]
+                else:
+                    feat_v = torch.cat(
+                        [
+                            backbone_extractor.extract(rgb_frames=rgb_in[j : j + 1]).features
+                            for j in range(rgb_in.shape[0])
+                        ],
+                        dim=0,
+                    )
+        val_feats[s:e] = feat_v.to(dtype=torch.bfloat16).cpu()
+
+    # Atomic binary + safetensors writes
+    tr_bin = dump_dir / "train_features.bf16.bin"
+    tr_tmp = dump_dir / "train_features.bf16.tmp"
+    train_feats.contiguous().view(torch.uint16).numpy().tofile(tr_tmp)
+    tr_tmp.replace(tr_bin)
+
+    va_bin = dump_dir / "val_features.bf16.bin"
+    va_tmp = dump_dir / "val_features.bf16.tmp"
+    val_feats.contiguous().view(torch.uint16).numpy().tofile(va_tmp)
+    va_tmp.replace(va_bin)
+
+    save_file(
+        {
+            "states": tr_states,
+            "actions": tr_actions,
+            "action_is_pad": tr_pad,
+            "sample_weights": tr_weights,
+        },
+        str(dump_dir / "train_tabular.safetensors"),
+    )
+    save_file(
+        {
+            "states": torch.stack(val_states_list, dim=0).contiguous(),
+            "actions": torch.stack(val_actions_list, dim=0).contiguous(),
+            "action_is_pad": torch.stack(val_pad_list, dim=0).contiguous(),
+        },
+        str(dump_dir / "val_tabular.safetensors"),
+    )
+    save_file(
+        normalizer.state_dict(),
+        str(dump_dir / "normalizer.safetensors"),
+        metadata={"artifact": "smolvla_mean_std_normalizer", "source_split": "train"},
+    )
+
+    meta = {
+        "schema_version": 1,
+        "dtype": "bfloat16",
+        "train_features_shape": list(train_feat_shape),
+        "val_features_shape": [n_val, s_vis, d_feat],
+        "backbone": args.backbone,
+        "online_backbone": args.online_backbone,
+        "backbone_layer": int(args.backbone_layer),
+        "backbone_checkpoint": str(args.backbone_checkpoint) if args.backbone_checkpoint else None,
+        "backbone_lora_weights": str(args.backbone_lora_weights) if args.backbone_lora_weights else None,
+        "backbone_lora_rank": args.backbone_lora_rank,
+        "backbone_lora_alpha": args.backbone_lora_alpha,
+        "backbone_lora_dora": bool(getattr(args, "backbone_lora_dora", False)),
+        "backbone_prompt": args.backbone_prompt,
+        "backbone_fps": (
+            float(backbone_extractor.config.fps)
+            if hasattr(backbone_extractor, "config") and hasattr(backbone_extractor.config, "fps")
+            else float(getattr(args, "backbone_fps", 30.0) or 30.0)
+        ),
+        "dataset_repo_id": args.dataset_repo_id,
+        "dataset_revision": args.dataset_revision,
+        "protocol": args.protocol,
+        "train_episodes": list(train_eps),
+        "val_episodes": list(val_eps),
+        "history_size": int(args.history_size),
+        "history_stride": int(args.history_stride),
+        "image_height": int(getattr(args, "image_height", 480)),
+        "image_width": int(getattr(args, "image_width", 640)),
+        "delta_actions": bool(args.delta_actions),
+        "state_feature_groups": str(args.state_feature_groups),
+        "val_sample_ids": val_sample_ids,
+    }
+    atomic_write_json(dump_dir / "metadata.json", meta)
+    print(
+        f"[two-stage] Stage-1 feature dump complete in {time.perf_counter() - t0:.1f}s -> {dump_dir}",
+        flush=True,
+    )
+
+
+def run_stage2_cached_features_training(args: argparse.Namespace) -> int:
+    """Stage-2 Two-Stage Cosmos 3: train pure SmolExpert on dumped bf16 features without loading DiT/VAE."""
+    feat_dir = Path(args.cached_features_dir).expanduser().resolve()
+    meta_path = feat_dir / "metadata.json"
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"Stage-2 cached features metadata not found: {meta_path}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    device = torch.device(args.device)
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    set_seed(args.seed)
+
+    if args.output_dir.exists():
+        existing_files = list(args.output_dir.iterdir())
+        if existing_files:
+            if not args.overwrite:
+                raise FileExistsError(
+                    f"Output directory {args.output_dir} is not empty (contains {len(existing_files)} files). "
+                    f"Pass --overwrite to overwrite own artifacts."
+                )
+            clean_own_artifacts(args.output_dir)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    t_load = time.perf_counter()
+    tr_shape = tuple(int(x) for x in meta["train_features_shape"])
+    va_shape = tuple(int(x) for x in meta["val_features_shape"])
+    tr_raw = np.memmap(feat_dir / "train_features.bf16.bin", dtype=np.uint16, mode="r", shape=tr_shape)
+    va_raw = np.fromfile(feat_dir / "val_features.bf16.bin", dtype=np.uint16).reshape(va_shape)
+    train_feats = torch.from_numpy(tr_raw).view(torch.bfloat16)
+    val_feats = torch.from_numpy(va_raw).view(torch.bfloat16)
+
+    tr_tab = load_file(str(feat_dir / "train_tabular.safetensors"), device="cpu")
+    va_tab = load_file(str(feat_dir / "val_tabular.safetensors"), device="cpu")
+
+    train_states_gpu = tr_tab["states"].to(device=device, dtype=torch.float32).contiguous()
+    train_actions_gpu = tr_tab["actions"].to(device=device, dtype=torch.float32).contiguous()
+    train_paddings_gpu = tr_tab["action_is_pad"].to(device=device, dtype=torch.bool).contiguous()
+    use_weights = args.critical_weight != 1.0 or args.idle_weight != 1.0
+    train_weights_gpu = (
+        tr_tab["sample_weights"].to(device=device, dtype=torch.float32).contiguous()
+        if (use_weights and "sample_weights" in tr_tab)
+        else None
+    )
+
+    feat_gb = train_feats.numel() * 2 / (1024**3)
+    feats_on_gpu = False
+    if device.type == "cuda" and getattr(args, "gpu_resident_latents", True) and feat_gb < 5.5:
+        try:
+            train_feats = train_feats.to(device=device)
+            feats_on_gpu = True
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            feats_on_gpu = False
+    if not feats_on_gpu and device.type == "cuda" and feat_gb <= 10.0:
+        train_feats = train_feats.pin_memory()
+
+    print(
+        f"[stage2] Loaded cached features in {time.perf_counter() - t_load:.2f}s: "
+        f"train={tr_shape} ({feat_gb:.2f} GB on {'cuda' if feats_on_gpu else 'pinned-cpu'}), val={va_shape}",
+        flush=True,
+    )
+
+    norm_src = (
+        args.normalizer_path
+        if (args.normalizer_path and args.normalizer_path.is_file())
+        else (feat_dir / "normalizer.safetensors")
+    )
+    if norm_src.is_file():
+        norm_sd = load_file(str(norm_src), device="cpu")
+        normalizer = SmolVLANormalizer(
+            state_mean=norm_sd["state_mean"],
+            state_std=norm_sd["state_std"],
+            action_mean=norm_sd["action_mean"],
+            action_std=norm_sd["action_std"],
+            eps=1e-8,
+            source_split="train",
+        )
+    else:
+        act_for_norm = tr_tab["actions"].clone()
+        if args.delta_actions:
+            act_for_norm[:, :, :5] = act_for_norm[:, :, :5] - tr_tab["states"][:, None, :5]
+        normalizer = SmolVLANormalizer.from_training_tensors(
+            state=tr_tab["states"],
+            action=act_for_norm,
+            action_is_pad=tr_tab["action_is_pad"],
+        )
+    save_file(
+        normalizer.state_dict(),
+        str(args.output_dir / "normalizer.safetensors"),
+        metadata={"artifact": "smolvla_mean_std_normalizer", "source_split": "train"},
+    )
+
+    k_passes, n_train, _s_vis, input_channels = tr_shape
+    val_dataset = _Stage2FeatureDataset(
+        features=val_feats,
+        states=va_tab["states"],
+        actions=va_tab["actions"],
+        action_is_pad=va_tab["action_is_pad"],
+        sample_ids=list(meta.get("val_sample_ids", [f"val-{i:06d}" for i in range(va_shape[0])])),
+        dataset_id=str(meta.get("dataset_repo_id") or "stage2"),
+        manifest_path=meta_path,
+    )
+
+    if args.dry_run:
+        decoder = build_synthetic_tiny_decoder(
+            input_channels=input_channels, normalizer=normalizer, device=device
+        )
+    else:
+        decoder = SmolExpertActionDecoder.from_pretrained(
+            args.checkpoint_path,
+            normalizer=normalizer,
+            device=device,
+            num_steps=args.num_steps,
+            input_channels=input_channels,
+        )
+    decoder._delta_actions = bool(args.delta_actions)
+    if args.model_checkpoint and args.model_checkpoint.is_file():
+        warm_sd = {k.replace("model.", ""): v for k, v in load_file(str(args.model_checkpoint)).items()}
+        decoder.load_state_dict(warm_sd)
+
+    if getattr(args, "triton_kernels", True) and device.type == "cuda":
+        from lerobot.policies.vam.triton_kernels import patch_model_with_triton_kernels
+
+        triton_counts = patch_model_with_triton_kernels(decoder)
+        print(f"[stage2] Patched SmolExpert with fused Triton kernels: {triton_counts}", flush=True)
+
+    trainable_params = [p for p in decoder.parameters() if p.requires_grad]
+    if args.optimizer == "muon":
+        optimizer: torch.optim.Optimizer = build_muon_adamw_optimizer(
+            decoder.named_parameters(),
+            lr=args.lr,
+            muon_lr=args.muon_lr,
+            weight_decay=args.weight_decay,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+        )
+    else:
+        optimizer = torch.optim.AdamW(
+            trainable_params,
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            fused=(device.type == "cuda"),
+        )
+
+    scheduler = build_scheduler(
+        optimizer,
+        scheduler_type=args.lr_scheduler,
+        warmup_steps=args.warmup_steps,
+        max_steps=args.max_steps,
+    )
+    ema = PowerLawEMA(trainable_params, max_decay=args.ema_max_decay) if args.use_ema else None
+    early_stopping = EarlyStoppingTracker(
+        patience=args.patience,
+        min_steps=args.min_steps,
+        min_delta=float(getattr(args, "min_delta", 0.0)),
+        mode="max" if args.select_metric == "val_dir_cos" else "min",
+    )
+
+    compile_mode = getattr(args, "compile_mode", "reduce-overhead")
+    if args.compile_loss and device.type == "cuda" and not args.dry_run:
+        print(f"[stage2] Compiling flow_matching_loss with mode='{compile_mode}'...", flush=True)
+        flow_matching_loss_fn = torch.compile(decoder.flow_matching_loss, mode=compile_mode)
+    else:
+        flow_matching_loss_fn = decoder.flow_matching_loss
+
+    run_manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "status": "running",
+        "trainer": "scripts/video_vam/train_smolexpert.py",
+        "mode": "stage2_cached_features",
+        "source_features_dir": str(feat_dir),
+        "source_metadata": {k: v for k, v in meta.items() if k != "val_sample_ids"},
+        "arguments": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+    }
+    atomic_write_json(args.output_dir / "run_manifest.json", run_manifest)
+
+    decoder.train()
+    opt_step = 0
+    best_checkpoint_path = args.output_dir / "best.safetensors"
+    tok_drop_p = float(getattr(args, "feature_token_dropout", 0.05))
+    feat_jitter_std = float(getattr(args, "feature_jitter_std", 0.01))
+    num_flow_t = max(1, int(getattr(args, "num_flow_timesteps", 1)))
+    use_cudagraph_mark = bool(
+        args.compile_loss and device.type == "cuda" and not args.dry_run and compile_mode == "reduce-overhead"
+    )
+    log_interval = max(1, min(200, args.val_every // 5))
+    log_loss_accum = torch.zeros((), device=device, dtype=torch.float32)
+    log_steps = 0
+    start_time = time.time()
+    t_log = time.perf_counter()
+
+    print(
+        f"[stage2] Starting Stage-2 SmolExpert training: max_steps={args.max_steps}, BS={args.batch_size}, "
+        f"K_flow={num_flow_t}, opt={args.optimizer}, ema={args.use_ema}, tok_drop={tok_drop_p}, jitter={feat_jitter_std}",
+        flush=True,
+    )
+
+    while opt_step < args.max_steps:
+        optimizer.zero_grad(set_to_none=True)
+        for _micro in range(args.grad_accum_steps):
+            p_idx = random.randrange(k_passes) if k_passes > 1 else 0
+            if feats_on_gpu:
+                b_idx_t = torch.randint(0, n_train, (args.batch_size,), device=device)
+                contexts = train_feats[p_idx, b_idx_t]
+            else:
+                b_idx_cpu = torch.randint(0, n_train, (args.batch_size,))
+                b_idx_t = b_idx_cpu.to(device=device, non_blocking=True)
+                contexts = train_feats[p_idx, b_idx_cpu].to(device=device, non_blocking=True)
+
+            if tok_drop_p > 0.0:
+                drop_mask = torch.rand((contexts.shape[0], contexts.shape[1], 1), device=device) < tok_drop_p
+                contexts = contexts.masked_fill(drop_mask, 0.0)
+            if feat_jitter_std > 0.0:
+                contexts = contexts + torch.randn_like(contexts) * feat_jitter_std
+
+            states = train_states_gpu[b_idx_t]
+            actions = train_actions_gpu[b_idx_t]
+            action_is_pad = train_paddings_gpu[b_idx_t]
+            sample_w = train_weights_gpu[b_idx_t] if train_weights_gpu is not None else None
+            states, actions_out = apply_calibration_and_dropout(
+                states,
+                actions,
+                delta_actions=bool(args.delta_actions),
+                offset_aug_deg=float(args.state_offset_aug_deg),
+                state_dropout_prob=float(args.state_dropout_prob),
+            )
+            assert actions_out is not None
+            actions = actions_out
+
+            if use_cudagraph_mark:
+                torch.compiler.cudagraph_mark_step_begin()
+            with torch.amp.autocast(
+                device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
+            ):
+                loss_kwargs: dict[str, Any] = {
+                    "state": states,
+                    "action": actions,
+                    "context": contexts,
+                    "action_is_pad": action_is_pad,
+                    "sample_weight": sample_w,
+                }
+                if num_flow_t > 1:
+                    loss_kwargs["num_flow_timesteps"] = num_flow_t
+                loss = flow_matching_loss_fn(**loss_kwargs)
+            (loss / args.grad_accum_steps).backward()
+            log_loss_accum = log_loss_accum + loss.detach().float() / args.grad_accum_steps
+
+        if args.grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
+        optimizer.step()
+        scheduler.step()
+        opt_step += 1
+        if ema is not None:
+            ema.update(opt_step)
+        log_steps += 1
+
+        if opt_step % log_interval == 0 or opt_step == 1 or opt_step == args.max_steps:
+            avg_loss = float((log_loss_accum / max(1, log_steps)).item())
+            dt_win = max(1e-6, time.perf_counter() - t_log)
+            sps = log_steps / dt_win
+            eff_smp = sps * args.batch_size * args.grad_accum_steps * num_flow_t
+            print(
+                f"[stage2] Step {opt_step}/{args.max_steps} | Loss: {avg_loss:.4f} | "
+                f"LR: {scheduler.get_last_lr()[0]:.2e} | {sps:.1f} step/s ({eff_smp:.0f} flow-smp/s) | "
+                f"Elapsed: {time.time() - start_time:.1f}s",
+                flush=True,
+            )
+            log_loss_accum.zero_()
+            log_steps = 0
+            t_log = time.perf_counter()
+
+        max_sec = getattr(args, "max_train_seconds", None)
+        time_limit_reached = max_sec is not None and (time.time() - start_time) >= float(max_sec)
+        if opt_step % args.val_every == 0 or opt_step == args.max_steps or time_limit_reached:
+            ema_ctx = ema.average_parameters() if ema is not None else contextlib.nullcontext()
+            with ema_ctx:
+                val_metrics = evaluate_validation(
+                    decoder,
+                    val_dataset,
+                    device=device,
+                    batch_size=args.batch_size,
+                    num_steps=args.num_steps,
+                    seed=args.seed,
+                    val_flow_num_t=args.val_flow_num_t,
+                )
+                select_val = float(val_metrics[args.select_metric])
+                is_best = early_stopping.update(select_val, opt_step)
+                if is_best:
+                    save_weights_artifact(
+                        args.output_dir,
+                        "best",
+                        decoder.state_dict(),
+                        opt_step,
+                        run_manifest,
+                        metric=select_val,
+                    )
+                    best_meta = {
+                        "step": opt_step,
+                        "select_metric": args.select_metric,
+                        "val_rmse": float(val_metrics["val_rmse"]),
+                        "val_h1": float(val_metrics["val_h1"]),
+                        "val_first5": float(val_metrics["val_first5"]),
+                        "val_first5_pooled_rmse": float(val_metrics["val_first5_pooled_rmse"]),
+                        "arm_rmse_deg": float(val_metrics["arm_rmse_deg"]),
+                        "gripper_rmse": float(val_metrics["gripper_rmse"]),
+                        "val_dir_cos": float(val_metrics["val_dir_cos"]),
+                        "val_flow_loss": float(val_metrics["val_flow_loss"]),
+                        "backbone": meta.get("backbone", args.backbone),
+                        "protocol": meta.get("protocol", args.protocol),
+                        "train_episodes": meta.get("train_episodes", []),
+                        "val_episodes": meta.get("val_episodes", []),
+                    }
+                    (args.output_dir / "best_metrics.json").write_text(json.dumps(best_meta, indent=2) + "\n")
+            marker = f" *** BEST ({args.select_metric}) ***" if is_best else ""
+            print(
+                f"[stage2 Eval @ {opt_step}] Val Loss: {val_metrics['val_flow_loss']:.4f} | "
+                f"RMSE: {val_metrics['val_rmse']:.3f} (Arm: {val_metrics['arm_rmse_deg']:.3f}°, "
+                f"Grip: {val_metrics['gripper_rmse']:.3f}) | H1: {val_metrics['val_h1']:.3f} | "
+                f"First-5: {val_metrics['val_first5']:.3f} | DirCos: {val_metrics['val_dir_cos']:.3f}{marker}",
+                flush=True,
+            )
+            with open(args.output_dir / "metrics.jsonl", "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step": opt_step, **val_metrics, "is_best": is_best}) + "\n")
+            decoder.train()
+            t_log = time.perf_counter()
+            if early_stopping.should_stop or time_limit_reached:
+                break
+
+    total_time = time.time() - start_time
+    ema_ctx = ema.average_parameters() if ema is not None else contextlib.nullcontext()
+    with ema_ctx:
+        save_weights_artifact(args.output_dir, "last", decoder.state_dict(), opt_step, run_manifest)
+
+    if best_checkpoint_path.is_file():
+        decoder.load_state_dict(load_file(str(best_checkpoint_path)))
+    final_eval = evaluate_validation(
+        decoder,
+        val_dataset,
+        device=device,
+        batch_size=args.batch_size,
+        num_steps=args.num_steps,
+        seed=args.seed,
+        val_flow_num_t=args.val_flow_num_t,
+    )
+    summary = {
+        "status": "completed",
+        "mode": "stage2_cached_features",
+        "total_steps": opt_step,
+        "best_step": early_stopping.best_step,
+        "select_metric": args.select_metric,
+        "best_select_metric": early_stopping.best_metric,
+        "best_val_rmse": float(final_eval["val_rmse"]),
+        "best_val_first5": float(final_eval["val_first5"]),
+        "best_val_flow_loss": float(final_eval["val_flow_loss"]),
+        "total_time_seconds": total_time,
+        "num_flow_timesteps": num_flow_t,
+        "optimizer": args.optimizer,
+        "use_ema": args.use_ema,
+    }
+    (args.output_dir / "training_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    run_manifest["status"] = "completed"
+    atomic_write_json(args.output_dir / "run_manifest.json", run_manifest)
+
+    backend_val = str(meta.get("online_backbone") or meta.get("backbone") or "cosmos3_edge")
+    deployment_cfg: dict[str, Any] = {
+        "type": "video_vam",
+        "backend": backend_val,
+        "device": "cuda",
+        "input_features": {
+            "observation.images.front": {"type": "VISUAL", "shape": [3, 480, 640]},
+            "observation.state": {"type": "STATE", "shape": [int(normalizer.state_mean.shape[0])]},
+        },
+        "output_features": {"action": {"type": "ACTION", "shape": [int(normalizer.action_mean.shape[0])]}},
+        "camera_key": "observation.images.front",
+        "action_seed": 0,
+        "online_trained": True,
+        "online_backbone": backend_val,
+        "cosmos3_checkpoint": meta.get("backbone_checkpoint")
+        or str(_default_cosmos3_checkpoint(backend_val)),
+        "cosmos3_layer": int(meta.get("backbone_layer", 20)),
+        "cosmos3_lora_weights": meta.get("backbone_lora_weights"),
+        "cosmos3_lora_rank": meta.get("backbone_lora_rank"),
+        "cosmos3_lora_alpha": meta.get("backbone_lora_alpha"),
+        "cosmos3_lora_use_dora": bool(meta.get("backbone_lora_dora", False)),
+        "cosmos3_prompt": meta.get("backbone_prompt", args.backbone_prompt),
+        "cosmos3_fps": float(meta.get("backbone_fps", 30.0)),
+        "cosmos3_image_height": int(meta.get("image_height", 480)),
+        "cosmos3_image_width": int(meta.get("image_width", 640)),
+        "history_size": int(meta.get("history_size", 1)),
+        "history_stride": int(meta.get("history_stride", 1)),
+        "delta_actions": bool(args.delta_actions),
+        "state_dim": int(normalizer.state_mean.shape[0]),
+        "state_feature_groups": str(meta.get("state_feature_groups", args.state_feature_groups)),
+    }
+    (args.output_dir / "config.json").write_text(json.dumps(deployment_cfg, indent=2) + "\n")
+    print(
+        f"[stage2] Training finished in {total_time:.1f}s. Summary written to {args.output_dir}", flush=True
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.cached_features_dir is not None:
+        return run_stage2_cached_features_training(args)
     if args.eval_run_dir is not None:
         return evaluate_saved_run(args)
     if args.eval_only and is_cosmos3(args.online_backbone):
         raise ValueError("Online Cosmos3 reevaluation requires --eval-run-dir and --eval-report")
     cosmos3_identity, cosmos3_datasets = preflight_cosmos3_eval_caches(args)
+    global _TARGET_IMAGE_HW
+    img_h = int(getattr(args, "image_height", 480))
+    img_w = int(getattr(args, "image_width", 640))
+    _TARGET_IMAGE_HW = (img_h, img_w) if (img_h != 480 or img_w != 640) else None
+    if _TARGET_IMAGE_HW is not None:
+        print(f"Resizing online backbone inputs on GPU to {img_h}x{img_w}...", flush=True)
+
     device = torch.device(args.device)
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
@@ -2836,18 +4291,19 @@ def main(argv: list[str] | None = None) -> int:
             from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
             from lerobot.datasets.vam.config import VideoVAMDatasetConfig
 
-            if args.dataset_revision is None:
+            if args.dataset_revision is None and args.dataset_root is None:
                 raise ValueError(
                     f"--dataset-revision (a commit sha) is required for non-canonical dataset "
                     f"{args.dataset_repo_id}; unpinned 'main' makes results irreproducible."
                 )
-            meta = LeRobotDatasetMetadata(args.dataset_repo_id, revision=args.dataset_revision)
+            ds_rev = None if args.dataset_root is not None else args.dataset_revision
+            meta = LeRobotDatasetMetadata(args.dataset_repo_id, root=args.dataset_root, revision=ds_rev)
             task_str = args.backbone_prompt
             if getattr(meta, "tasks", None) is not None and len(meta.tasks) > 0:
                 task_str = meta.tasks.index[0] if hasattr(meta.tasks, "index") else str(meta.tasks[0])
             dataset_contract = VideoVAMDatasetConfig(
                 repo_id=args.dataset_repo_id,
-                revision=args.dataset_revision,
+                revision=args.dataset_revision or "local",
                 fps=meta.fps,
                 total_episodes=meta.total_episodes,
                 total_frames=meta.total_frames,
@@ -2924,6 +4380,7 @@ def main(argv: list[str] | None = None) -> int:
             args.eval2_manifest = str(candidate1)
             print(f"Auto-discovered Eval-Set 2 manifest: {args.eval2_manifest}")
 
+    parsed_history_offsets = parse_history_offsets(getattr(args, "history_offsets", ""))
     eval2_dataset: Any = None
     if args.eval2_manifest is not None and Path(args.eval2_manifest).is_file():
         print(f"  Eval-2 manifest: {args.eval2_manifest}")
@@ -2948,6 +4405,7 @@ def main(argv: list[str] | None = None) -> int:
             contract=dataset_contract,
             history_size=args.history_size,
             history_stride=args.history_stride,
+            history_offsets=parsed_history_offsets,
             state_feature_groups=args.state_feature_groups,
         )
         print(f"Eval-Set 2 Online Dataset Initialized ({len(eval2_dataset)} samples).")
@@ -2969,6 +4427,7 @@ def main(argv: list[str] | None = None) -> int:
             contract=dataset_contract,
             history_size=args.history_size,
             history_stride=args.history_stride,
+            history_offsets=parsed_history_offsets,
             state_feature_groups=args.state_feature_groups,
         )
 
@@ -2987,9 +4446,12 @@ def main(argv: list[str] | None = None) -> int:
             history_max_stride=args.history_max_stride,
             history_jitter_frames=args.history_jitter_frames,
             static_history_prob=args.static_history_prob,
+            history_offsets=parsed_history_offsets,
+            history_dropout_prob=float(getattr(args, "history_dropout_prob", 0.0)),
             critical_weight=args.critical_weight,
             idle_weight=args.idle_weight,
             state_feature_groups=args.state_feature_groups,
+            skip_video_preload=bool(getattr(args, "precache_vae_latents", False)),
         )
         print(
             f"Loaded online video training dataset with {len(train_dataset)} windows (stride {args.train_stride}, augment={args.augment})"
@@ -3075,6 +4537,10 @@ def main(argv: list[str] | None = None) -> int:
         normalizer = compute_training_normalizer(train_dataset, train_eps, args.output_dir)
         print(f"Normalizer computed and saved to {args.output_dir / 'normalizer.safetensors'}")
 
+    tap_layers = _resolve_backbone_tap_layers(args)
+    use_vis_attn_res = bool(getattr(args, "use_visual_attn_res", False)) and len(tap_layers) > 1
+    args.backbone_layer = int(tap_layers[-1])
+
     backbone_extractor: Any = None
     if val_dataset is not None and getattr(val_dataset[0], "context", None) is not None:
         sample_context = val_dataset[0].context
@@ -3133,7 +4599,7 @@ def main(argv: list[str] | None = None) -> int:
             b_cfg = Cosmos3ExtractorConfig(
                 backbone_name=canonical_name,
                 checkpoint_path=ckpt_dir,
-                hidden_layers=(args.backbone_layer,),
+                hidden_layers=tap_layers,
                 device=str(device),
                 dtype="bfloat16",
                 fps=resolved_cosmos3_fps,
@@ -3148,7 +4614,11 @@ def main(argv: list[str] | None = None) -> int:
                 quantization=quant_mode,
                 gradient_checkpointing=bool(getattr(args, "backbone_grad_checkpointing", True))
                 and train_bb_lora,
-                compile_dit=(not train_bb_lora) and (quant_mode is None),
+                compile_dit=(
+                    bool(args.compile_dit)
+                    if getattr(args, "compile_dit", None) is not None
+                    else ((not train_bb_lora) and (quant_mode is None))
+                ),
                 compile_vae=True,
                 vae_compile_mode="default",
             )
@@ -3158,8 +4628,9 @@ def main(argv: list[str] | None = None) -> int:
                 else f"frozen (lora: {args.backbone_lora_weights})"
             )
             quant_str = f", quant={quant_mode}" if quant_mode else ""
+            attnres_str = f", visual_attnres={list(tap_layers)}" if use_vis_attn_res else ""
             print(
-                f"Loading online backbone {args.online_backbone} (layer {args.backbone_layer}, {adapter_mode_str}{quant_str})..."
+                f"Loading online backbone {args.online_backbone} (layer {args.backbone_layer}, {adapter_mode_str}{quant_str}{attnres_str})..."
             )
             backbone_extractor = Cosmos3FeatureExtractor(b_cfg)
             backbone_extractor._smolexpert_eval_identity = cosmos3_identity
@@ -3167,6 +4638,21 @@ def main(argv: list[str] | None = None) -> int:
             if not train_bb_lora:
                 for p in backbone_extractor.parameters():
                     p.requires_grad_(False)
+            if getattr(args, "init_backbone_lora", None) is not None:
+                init_lora_info = load_init_backbone_lora(
+                    backbone_extractor.transformer,
+                    args.init_backbone_lora,
+                    rank=args.backbone_lora_rank,
+                    alpha=args.backbone_lora_alpha,
+                    use_dora=bool(getattr(args, "backbone_lora_dora", False)),
+                    require_nonzero=True,
+                )
+                print(
+                    f"[init-backbone-lora] Loaded {init_lora_info['loaded_tensors']} LoRA tensors from "
+                    f"{init_lora_info['path']} (l2_norm={init_lora_info['total_l2_norm']:.4f}, "
+                    f"max_abs_B={init_lora_info['max_abs_lora_B']:.4e})",
+                    flush=True,
+                )
         elif any(k in b_key for k in ("cosmos2b", "cosmos_2b", "cosmos_t2", "cosmos")):
             from types import SimpleNamespace
 
@@ -3348,12 +4834,31 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Context feature shape: [{num_tokens} tokens, {input_channels} channels]")
 
     # 5. Build or Load SmolExpert Action Decoder (Fail-Closed: no silent toy fallback)
+    use_history_poses = bool(getattr(args, "use_history_poses", False))
+    history_pose_dim = ACTION_DIM if use_history_poses else 0
+    resolved_history_offsets = (
+        parsed_history_offsets
+        if parsed_history_offsets is not None
+        else tuple(
+            -(args.history_size - 1 - k) * max(1, int(args.history_stride)) for k in range(args.history_size)
+        )
+    )
+    resolved_history_fps = (
+        float(dataset_contract.fps)
+        if is_online and hasattr(dataset_contract, "fps")
+        else float(getattr(args, "backbone_fps", 30.0) or 30.0)
+    )
     if args.dry_run:
         print("Using architecture-matched synthetic tiny SmolExpert decoder (explicit --dry-run)...")
         decoder = build_synthetic_tiny_decoder(
             input_channels=input_channels,
             normalizer=normalizer,
             device=device,
+            num_visual_layers=len(tap_layers),
+            use_visual_attn_res=use_vis_attn_res,
+            history_pose_dim=history_pose_dim,
+            history_offsets=resolved_history_offsets,
+            history_fps=resolved_history_fps,
         )
     else:
         print(f"Loading pretrained SmolExpert from {args.checkpoint_path}...")
@@ -3363,9 +4868,16 @@ def main(argv: list[str] | None = None) -> int:
             device=device,
             num_steps=args.num_steps,
             input_channels=input_channels,
+            num_visual_layers=len(tap_layers),
+            use_visual_attn_res=use_vis_attn_res,
+            history_pose_dim=history_pose_dim,
+            history_offsets=resolved_history_offsets,
+            history_fps=resolved_history_fps,
         )
 
     decoder._delta_actions = bool(args.delta_actions)
+    if not args.eval_only and getattr(args, "init_decoder_weights", None) is not None:
+        load_init_decoder_weights(decoder, args.init_decoder_weights)
     decoder_trainable_params = [p for p in decoder.parameters() if p.requires_grad]
     backbone_trainable_params = (
         [p for p in backbone_extractor.parameters() if p.requires_grad]
@@ -3444,14 +4956,16 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"  Trajectory RMSE: {eval1_res['val_rmse']:.3f} | Arm RMSE: {eval1_res['arm_rmse_deg']:.3f}° | "
             f"Gripper RMSE: {eval1_res['gripper_rmse']:.3f} | H1: {eval1_res['val_h1']:.3f} | "
-            f"First-5 (Mean): {eval1_res['val_first5']:.3f} | First-5 (Pooled): {eval1_res['val_first5_pooled_rmse']:.3f}"
+            f"First-5 (Mean): {eval1_res['val_first5']:.3f} | First-5 (Pooled): {eval1_res['val_first5_pooled_rmse']:.3f} | "
+            f"DirCos: {eval1_res['val_dir_cos']:.3f}"
         )
         if eval2_res is not None:
             print(f"Eval-Set 2 (New Benchmark, eps {eval2_eps[0]}..{eval2_eps[-1]}):")
             print(
                 f"  Trajectory RMSE: {eval2_res['val_rmse']:.3f} | Arm RMSE: {eval2_res['arm_rmse_deg']:.3f}° | "
                 f"Gripper RMSE: {eval2_res['gripper_rmse']:.3f} | H1: {eval2_res['val_h1']:.3f} | "
-                f"First-5 (Mean): {eval2_res['val_first5']:.3f} | First-5 (Pooled): {eval2_res['val_first5_pooled_rmse']:.3f}"
+                f"First-5 (Mean): {eval2_res['val_first5']:.3f} | First-5 (Pooled): {eval2_res['val_first5_pooled_rmse']:.3f} | "
+                f"DirCos: {eval2_res['val_dir_cos']:.3f}"
             )
         print("=" * 80 + "\n")
         return 0
@@ -3463,8 +4977,27 @@ def main(argv: list[str] | None = None) -> int:
         run_manifest["online_feature_identity"] = cosmos3_identity
     atomic_write_json(args.output_dir / "run_manifest.json", run_manifest)
 
-    # 6. Optimizer & Scheduler
-    if backbone_trainable_params:
+    # 6. Optimizer & Scheduler (fused CUDA AdamW or 5-step BF16 Newton-Schulz Muon)
+    use_fused_adamw = device.type == "cuda"
+    if getattr(args, "optimizer", "adamw") == "muon":
+        extra_bb_groups: list[dict[str, Any]] | None = None
+        if backbone_trainable_params:
+            extra_bb_groups = [
+                {
+                    "params": backbone_trainable_params,
+                    "lr": getattr(args, "backbone_lora_lr", args.lr),
+                }
+            ]
+        optimizer: torch.optim.Optimizer = build_muon_adamw_optimizer(
+            decoder.named_parameters(),
+            lr=args.lr,
+            muon_lr=getattr(args, "muon_lr", None),
+            extra_adamw_groups=extra_bb_groups,
+            weight_decay=args.weight_decay,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+        )
+    elif backbone_trainable_params:
         param_groups: list[dict[str, Any]] = [
             {"params": decoder_trainable_params, "lr": args.lr},
             {"params": backbone_trainable_params, "lr": getattr(args, "backbone_lora_lr", args.lr)},
@@ -3475,6 +5008,7 @@ def main(argv: list[str] | None = None) -> int:
             weight_decay=args.weight_decay,
             betas=(0.9, 0.95),
             eps=1e-8,
+            fused=use_fused_adamw,
         )
     else:
         optimizer = torch.optim.AdamW(
@@ -3483,76 +5017,114 @@ def main(argv: list[str] | None = None) -> int:
             weight_decay=args.weight_decay,
             betas=(0.9, 0.95),
             eps=1e-8,
+            fused=use_fused_adamw,
         )
+    if getattr(args, "triton_kernels", True) and device.type == "cuda":
+        from lerobot.policies.vam.triton_kernels import patch_model_with_triton_kernels
+
+        triton_counts = patch_model_with_triton_kernels(decoder)
+        print(f"Patched SmolExpert with fused Triton kernels: {triton_counts}", flush=True)
+        if backbone_extractor is not None and hasattr(backbone_extractor, "transformer"):
+            bb_counts = patch_model_with_triton_kernels(backbone_extractor.transformer, patch_mlp=False)
+            print(f"Patched Cosmos3 DiT with fused CUDA RMSNorm: {bb_counts}", flush=True)
     scheduler = build_scheduler(
         optimizer,
         scheduler_type=args.lr_scheduler,
         warmup_steps=args.warmup_steps,
         max_steps=args.max_steps,
     )
-    early_stopping = EarlyStoppingTracker(patience=args.patience, min_steps=args.min_steps)
-
-    # Initial Validation check at step 0
-    print("Running initial validation check...")
-    val_metrics = evaluate_validation(
-        decoder,
-        val_dataset,
-        device=device,
-        batch_size=args.batch_size,
-        num_steps=min(args.num_steps, 5 if args.dry_run else args.num_steps),
-        seed=args.seed,
-        val_flow_num_t=args.val_flow_num_t,
-        extractor=backbone_extractor,
-        kinematics=kinematics,
+    ema = (
+        PowerLawEMA(trainable_params, max_decay=float(getattr(args, "ema_max_decay", 0.999)))
+        if getattr(args, "use_ema", False)
+        else None
     )
-    print(
-        f"Initial Val -> RMSE: {val_metrics['val_rmse']:.3f}, "
-        f"Arm RMSE: {val_metrics['arm_rmse_deg']:.3f}°, "
-        f"Gripper RMSE: {val_metrics['gripper_rmse']:.3f}, "
-        f"H1: {val_metrics['val_h1']:.3f}, "
-        f"Flow Loss: {val_metrics['val_flow_loss']:.4f} "
-        f"(select_metric={args.select_metric})"
-    )
-    if args.model_checkpoint and args.model_checkpoint.is_file():
-        init_select_val = float(val_metrics[args.select_metric])
-        early_stopping.update(init_select_val, 0)
-        save_weights_artifact(
-            args.output_dir, "best", decoder.state_dict(), 0, run_manifest, metric=init_select_val
+    use_minimax = args.select_metric == "val_dir_cos_minimax"
+    val_m_samples = max(2, int(getattr(args, "val_m_samples", 16))) if use_minimax else 1
+    minimax_tracker = (
+        QuantileMinimaxTracker(
+            patience=args.patience,
+            min_steps=args.min_steps,
+            minimax_tol=float(getattr(args, "minimax_tol", 0.02)),
         )
-        if backbone_trainable_params and hasattr(backbone_extractor, "transformer"):
-            from lerobot.policies.vam.cosmos3_lora import save_cosmos3_lora
+        if use_minimax
+        else None
+    )
+    early_stopping = EarlyStoppingTracker(
+        patience=args.patience,
+        min_steps=args.min_steps,
+        min_delta=float(getattr(args, "min_delta", 0.0)),
+        mode="max" if args.select_metric == "val_dir_cos" else "min",
+    )
 
-            save_cosmos3_lora(
-                backbone_extractor.transformer,
-                args.output_dir / "best_backbone_lora.safetensors",
-                rank=args.backbone_lora_rank,
-                alpha=args.backbone_lora_alpha,
-                use_dora=bool(getattr(args, "backbone_lora_dora", False)),
+    # Initial Validation check at step 0 (skip when only dumping Stage-1 features)
+    if getattr(args, "dump_features_dir", None) is None:
+        print("Running initial validation check...")
+        val_metrics = evaluate_validation(
+            decoder,
+            val_dataset,
+            device=device,
+            batch_size=args.batch_size,
+            num_steps=min(args.num_steps, 5 if args.dry_run else args.num_steps),
+            seed=args.seed,
+            val_flow_num_t=args.val_flow_num_t,
+            extractor=backbone_extractor,
+            kinematics=kinematics,
+        )
+        print(
+            f"Initial Val -> RMSE: {val_metrics['val_rmse']:.3f}, "
+            f"Arm RMSE: {val_metrics['arm_rmse_deg']:.3f}°, "
+            f"Gripper RMSE: {val_metrics['gripper_rmse']:.3f}, "
+            f"H1: {val_metrics['val_h1']:.3f}, "
+            f"DirCos: {val_metrics['val_dir_cos']:.3f}, "
+            f"Flow Loss: {val_metrics['val_flow_loss']:.4f} "
+            f"(select_metric={args.select_metric})"
+        )
+        if args.model_checkpoint and args.model_checkpoint.is_file():
+            init_select_val = float(val_metrics.get(args.select_metric, val_metrics["val_dir_cos"]))
+            early_stopping.update(init_select_val, 0)
+            save_weights_artifact(
+                args.output_dir, "best", decoder.state_dict(), 0, run_manifest, metric=init_select_val
             )
-        init_best_meta = {
-            "step": 0,
-            "select_metric": args.select_metric,
-            "val_rmse": float(val_metrics["val_rmse"]),
-            "val_h1": float(val_metrics["val_h1"]),
-            "val_first5": float(val_metrics["val_first5"]),
-            "val_first5_pooled_rmse": float(val_metrics["val_first5_pooled_rmse"]),
-            "arm_rmse_deg": float(val_metrics["arm_rmse_deg"]),
-            "gripper_rmse": float(val_metrics["gripper_rmse"]),
-            "val_flow_loss": float(val_metrics["val_flow_loss"]),
-            "eval1_rmse": float(val_metrics["val_rmse"]),
-            "eval1_h1": float(val_metrics["val_h1"]),
-            "eval1_first5": float(val_metrics["val_first5"]),
-            "eval1_flow_loss": float(val_metrics["val_flow_loss"]),
-            "backbone": args.backbone,
-            "protocol": effective_protocol,
-            "train_episodes": list(train_eps),
-            "val_episodes": list(val_eps),
-        }
-        (args.output_dir / "best_metrics.json").write_text(json.dumps(init_best_meta, indent=2) + "\n")
+            if backbone_trainable_params and hasattr(backbone_extractor, "transformer"):
+                from lerobot.policies.vam.cosmos3_lora import save_cosmos3_lora
+
+                save_cosmos3_lora(
+                    backbone_extractor.transformer,
+                    args.output_dir / "best_backbone_lora.safetensors",
+                    rank=args.backbone_lora_rank,
+                    alpha=args.backbone_lora_alpha,
+                    use_dora=bool(getattr(args, "backbone_lora_dora", False)),
+                )
+            init_best_meta = {
+                "step": 0,
+                "select_metric": args.select_metric,
+                "val_rmse": float(val_metrics["val_rmse"]),
+                "val_h1": float(val_metrics["val_h1"]),
+                "val_first5": float(val_metrics["val_first5"]),
+                "val_first5_pooled_rmse": float(val_metrics["val_first5_pooled_rmse"]),
+                "arm_rmse_deg": float(val_metrics["arm_rmse_deg"]),
+                "gripper_rmse": float(val_metrics["gripper_rmse"]),
+                "val_dir_cos": float(val_metrics["val_dir_cos"]),
+                "val_flow_loss": float(val_metrics["val_flow_loss"]),
+                "eval1_rmse": float(val_metrics["val_rmse"]),
+                "eval1_h1": float(val_metrics["val_h1"]),
+                "eval1_first5": float(val_metrics["val_first5"]),
+                "eval1_flow_loss": float(val_metrics["val_flow_loss"]),
+                "backbone": args.backbone,
+                "protocol": effective_protocol,
+                "train_episodes": list(train_eps),
+                "val_episodes": list(val_eps),
+            }
+            (args.output_dir / "best_metrics.json").write_text(json.dumps(init_best_meta, indent=2) + "\n")
 
     # 7. Training Loop with Exact Gradient Accumulation
-    if args.compile_loss and device.type == "cuda" and not args.dry_run:
-        compile_mode = "default"
+    compile_mode = getattr(args, "compile_mode", "reduce-overhead")
+    if (
+        args.compile_loss
+        and device.type == "cuda"
+        and not args.dry_run
+        and getattr(args, "dump_features_dir", None) is None
+    ):
         print(f"Compiling flow_matching_loss with mode='{compile_mode}'...", flush=True)
         flow_matching_loss_fn = torch.compile(decoder.flow_matching_loss, mode=compile_mode)
     else:
@@ -3564,6 +5136,358 @@ def main(argv: list[str] | None = None) -> int:
     data_idx = 0
 
     best_checkpoint_path = args.output_dir / "best.safetensors"
+
+    # Optional streaming WanVAE latent precaching (supports h=1 & h>1 e.g. h=9; disk-persisted + GPU-resident <5.5GB)
+    pre_latents: Tensor | None = None
+    train_states_gpu: Tensor | None = None
+    train_actions_gpu: Tensor | None = None
+    train_paddings_gpu: Tensor | None = None
+    train_weights_gpu: Tensor | None = None
+    train_history_states_gpu: Tensor | None = None
+    history_rel_times_gpu: Tensor | None = (
+        torch.tensor(
+            [float(o) / resolved_history_fps for o in resolved_history_offsets],
+            device=device,
+            dtype=torch.float32,
+        )
+        if use_history_poses
+        else None
+    )
+    if (
+        is_online
+        and not args.dry_run
+        and getattr(args, "precache_vae_latents", False)
+        and backbone_extractor is not None
+        and hasattr(backbone_extractor, "encode_latents")
+        and hasattr(backbone_extractor, "forward_transformer_blocks")
+        and getattr(train_dataset, "_tabular_preloaded", False)
+    ):
+        import bisect
+        import gc
+
+        import av
+
+        t_pre = time.perf_counter()
+        k_passes = max(1, int(getattr(args, "vae_aug_passes", 6))) if args.augment else 1
+        n_train = len(train_dataset)
+        hist_len = int(args.history_size)
+        # Probe latent shape once
+        probe_h, probe_w = _TARGET_IMAGE_HW if _TARGET_IMAGE_HW is not None else (480, 640)
+        with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+            probe_rgb = torch.zeros((1, 3, hist_len, probe_h, probe_w), device=device, dtype=torch.float32)
+            probe_lat = backbone_extractor.encode_latents(probe_rgb, max_vae_batch=1)
+        lat_shape = tuple(int(d) for d in probe_lat.shape[1:])
+        full_lat_shape = (k_passes, n_train, *lat_shape)
+        expected_lat_bytes = int(np.prod(full_lat_shape)) * 2
+
+        vae_cache_dir = str(getattr(args, "vae_cache_dir", "") or "")
+        cache_bin_path: Path | None = None
+        cache_meta_path: Path | None = None
+        cache_hit = False
+        if vae_cache_dir and vae_cache_dir.lower() != "none":
+            cache_key_payload = {
+                "v": 1,
+                "dataset_repo_id": str(args.dataset_repo_id),
+                "dataset_revision": str(args.dataset_revision),
+                "train_eps": list(train_eps),
+                "train_stride": int(args.train_stride),
+                "history_size": hist_len,
+                "history_stride": int(args.history_stride),
+                "history_min_stride": int(args.history_min_stride),
+                "history_max_stride": int(args.history_max_stride),
+                "history_jitter_frames": int(args.history_jitter_frames),
+                "static_history_prob": float(args.static_history_prob),
+                "image_height": int(probe_h),
+                "image_width": int(probe_w),
+                "k_passes": int(k_passes),
+                "augment": bool(args.augment),
+                "aug_strategy": str(getattr(args, "aug_strategy", "physics")),
+                "spatial_crop": bool(getattr(args, "spatial_crop", False)),
+                "backbone": str(args.online_backbone),
+                "shape": list(full_lat_shape),
+                "seed": int(args.seed),
+            }
+            if parsed_history_offsets is not None:
+                cache_key_payload["history_offsets"] = list(parsed_history_offsets)
+            cache_digest = hashlib.sha256(
+                json.dumps(cache_key_payload, sort_keys=True).encode("utf-8")
+            ).hexdigest()[:16]
+            cdir = Path(vae_cache_dir).expanduser()
+            cdir.mkdir(parents=True, exist_ok=True)
+            cache_bin_path = cdir / f"wanvae_{cache_digest}.bf16.bin"
+            cache_meta_path = cdir / f"wanvae_{cache_digest}.json"
+            if cache_bin_path.is_file() and cache_bin_path.stat().st_size == expected_lat_bytes:
+                t_hit = time.perf_counter()
+                raw_u16 = np.fromfile(cache_bin_path, dtype=np.uint16).reshape(full_lat_shape)
+                pre_latents = torch.from_numpy(raw_u16).view(torch.bfloat16)
+                cache_hit = True
+                print(
+                    f"[fast-cosmos3] WanVAE disk cache HIT ({cache_bin_path.name}): shape={full_lat_shape} "
+                    f"({expected_lat_bytes / (1024**3):.2f} GB) loaded in {time.perf_counter() - t_hit:.2f}s",
+                    flush=True,
+                )
+
+        if not cache_hit:
+            pre_latents = torch.empty(full_lat_shape, dtype=torch.bfloat16, device="cpu")
+            # Group items by MP4 and episode so each MP4 is decoded once
+            by_mp4_eps: dict[str, dict[int, list[tuple[int, int]]]] = {}
+            for item_idx, (ep_i, frame_i, _local_i) in enumerate(train_dataset.index_map):
+                vp, _from_ts, _q_ts = train_dataset._ep_video_info[ep_i]
+                by_mp4_eps.setdefault(str(vp), {}).setdefault(ep_i, []).append((item_idx, frame_i))
+
+            if hist_len == 1:
+                encode_bs = 64 if probe_h <= 288 else 16
+            else:
+                # Scale batch size safely for multi-frame windows (e.g. h=5/9/13)
+                base_bs = 64 if probe_h <= 288 else 16
+                encode_bs = max(4, base_bs // max(1, (hist_len + 1) // 2))
+
+            with torch.no_grad():
+                for vp_idx, (vp_str, ep_map) in enumerate(by_mp4_eps.items(), start=1):
+                    t_mp4 = time.perf_counter()
+                    # Stream one episode at a time (~200 frames = ~180 MB RAM instead of 40+ GB for a full MP4).
+                    sorted_eps: list[tuple[int, list[tuple[int, int]], float, np.ndarray, float, float]] = []
+                    for ep_i, ep_items in ep_map.items():
+                        _vp, from_ts, q_ts = train_dataset._ep_video_info[ep_i]
+                        q_arr = np.asarray(q_ts, dtype=np.float64)
+                        if len(q_arr) == 0:
+                            continue
+                        ep_min_ts = float(q_arr.min()) + float(from_ts)
+                        ep_max_ts = float(q_arr.max()) + float(from_ts)
+                        sorted_eps.append((ep_i, ep_items, float(from_ts), q_arr, ep_min_ts, ep_max_ts))
+                    sorted_eps.sort(key=lambda item: item[4])
+                    n_mp4_items = sum(len(item[1]) for item in sorted_eps)
+                    encoded_so_far = 0
+
+                    def _encode_episode_items(
+                        ep_items_in: list[tuple[int, int]],
+                        from_ts_in: float,
+                        q_arr_in: np.ndarray,
+                        buf_frames: list[np.ndarray],
+                        buf_ts: list[float],
+                    ) -> int:
+                        n_v = len(buf_frames)
+                        if n_v == 0 or not ep_items_in:
+                            return 0
+                        fmap: list[int] = []
+                        for qt_rel in q_arr_in:
+                            qt = float(qt_rel) + from_ts_in
+                            pos = bisect.bisect_left(buf_ts, qt)
+                            if pos <= 0:
+                                fi = 0
+                            elif pos >= n_v:
+                                fi = n_v - 1
+                            else:
+                                fi = pos if abs(buf_ts[pos] - qt) < abs(qt - buf_ts[pos - 1]) else pos - 1
+                            fmap.append(fi)
+                        ep_len = len(fmap)
+                        for s in range(0, len(ep_items_in), encode_bs):
+                            chunk = ep_items_in[s : s + encode_bs]
+                            dst_slice = [c[0] for c in chunk]
+                            if hist_len == 1:
+                                b_np = np.stack([buf_frames[fmap[frame_i]] for _d, frame_i in chunk], axis=0)
+                                b_u8_base = (
+                                    torch.from_numpy(b_np).permute(0, 3, 1, 2).unsqueeze(1).to(device=device)
+                                )
+                            else:
+                                b_u8_base = None
+
+                            for p_i in range(k_passes):
+                                if hist_len == 1:
+                                    assert b_u8_base is not None
+                                    b_u8 = b_u8_base
+                                else:
+                                    win_np_list = []
+                                    for _d, frame_i in chunk:
+                                        if p_i == 0 or not args.augment:
+                                            win = clamp_history_window_indices(
+                                                frame_i, ep_len, train_dataset._cam_delta_indices
+                                            )
+                                        elif train_dataset.history_offsets is not None:
+                                            win = clamp_history_window_indices(
+                                                frame_i,
+                                                ep_len,
+                                                train_dataset.history_offsets,
+                                                jitter_frames=args.history_jitter_frames,
+                                                static_prob=args.static_history_prob,
+                                            )
+                                        else:
+                                            win = sample_history_window_indices(
+                                                frame=frame_i,
+                                                ep_len=ep_len,
+                                                history_size=hist_len,
+                                                base_stride=args.history_stride,
+                                                min_stride=args.history_min_stride,
+                                                max_stride=args.history_max_stride,
+                                                jitter_frames=args.history_jitter_frames,
+                                                static_prob=args.static_history_prob,
+                                            )
+                                        win_np_list.append(
+                                            np.stack([buf_frames[fmap[w]] for w in win], axis=0)
+                                        )
+                                    b_np_h = np.stack(win_np_list, axis=0)  # [B, H, img_h, img_w, 3]
+                                    b_u8 = torch.from_numpy(b_np_h).permute(0, 1, 4, 2, 3).to(device=device)
+
+                                if p_i == 0 or not args.augment:
+                                    rgb_in = unaugmented_temporal_window_gpu(b_u8)
+                                elif getattr(args, "aug_strategy", "physics") == "physics":
+                                    rgb_in = physics_augment_temporal_window_gpu(b_u8)
+                                else:
+                                    rgb_in = augment_temporal_window_gpu(
+                                        b_u8, spatial_crop=getattr(args, "spatial_crop", False)
+                                    )
+                                with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+                                    lat_out = backbone_extractor.encode_latents(
+                                        rgb_in, max_vae_batch=encode_bs
+                                    )
+                                pre_latents[p_i, dst_slice] = lat_out.to(dtype=torch.bfloat16).cpu()
+                        return len(ep_items_in)
+
+                    margin_s = 0.25
+                    buf_frames: list[np.ndarray] = []
+                    buf_ts: list[float] = []
+                    ep_ptr = 0
+                    frame_idx = 0
+                    with av.open(vp_str) as container:
+                        stream = container.streams.video[0]
+                        stream.thread_type = "AUTO"
+                        tb = float(stream.time_base) if stream.time_base is not None else 1.0 / 30.0
+                        fps_v = float(stream.average_rate) if stream.average_rate is not None else 30.0
+                        for fr in container.decode(stream):
+                            cur_ts = float(fr.pts * tb) if fr.pts is not None else frame_idx / fps_v
+                            frame_idx += 1
+                            while ep_ptr < len(sorted_eps) and cur_ts > sorted_eps[ep_ptr][5] + margin_s:
+                                _ei, e_items, f_ts, q_arr, _mn, _mx = sorted_eps[ep_ptr]
+                                prev_bucket = encoded_so_far // 2048
+                                encoded_so_far += _encode_episode_items(
+                                    e_items, f_ts, q_arr, buf_frames, buf_ts
+                                )
+                                if encoded_so_far // 2048 > prev_bucket:
+                                    print(
+                                        f"[fast-cosmos3] MP4 {vp_idx}/{len(by_mp4_eps)}: {encoded_so_far}/{n_mp4_items} windows ({100.0 * encoded_so_far / max(1, n_mp4_items):.0f}%) in {time.perf_counter() - t_mp4:.1f}s",
+                                        flush=True,
+                                    )
+                                ep_ptr += 1
+                                if ep_ptr < len(sorted_eps):
+                                    keep_from = sorted_eps[ep_ptr][4] - margin_s
+                                    drop_n = bisect.bisect_left(buf_ts, keep_from)
+                                    if drop_n > 0:
+                                        del buf_frames[:drop_n]
+                                        del buf_ts[:drop_n]
+                                else:
+                                    buf_frames.clear()
+                                    buf_ts.clear()
+                            if ep_ptr >= len(sorted_eps):
+                                break
+                            if cur_ts >= sorted_eps[ep_ptr][4] - margin_s:
+                                buf_frames.append(fr.to_ndarray(format="rgb24"))
+                                buf_ts.append(cur_ts)
+
+                    while ep_ptr < len(sorted_eps):
+                        _ei, e_items, f_ts, q_arr, _mn, _mx = sorted_eps[ep_ptr]
+                        encoded_so_far += _encode_episode_items(e_items, f_ts, q_arr, buf_frames, buf_ts)
+                        ep_ptr += 1
+                    buf_frames.clear()
+                    buf_ts.clear()
+                    print(
+                        f"[fast-cosmos3] Streamed MP4 {vp_idx}/{len(by_mp4_eps)}: {encoded_so_far} windows (h={hist_len}, bs={encode_bs}) x {k_passes} passes in {time.perf_counter() - t_mp4:.1f}s",
+                        flush=True,
+                    )
+
+            if cache_bin_path is not None and cache_meta_path is not None:
+                try:
+                    t_save = time.perf_counter()
+                    tmp_bin = cache_bin_path.with_suffix(".tmp")
+                    pre_latents.contiguous().view(torch.uint16).numpy().tofile(tmp_bin)
+                    tmp_bin.replace(cache_bin_path)
+                    cache_meta_path.write_text(
+                        json.dumps(cache_key_payload, indent=2) + "\n", encoding="utf-8"
+                    )
+                    print(
+                        f"[fast-cosmos3] Saved WanVAE disk cache ({cache_bin_path.name}, "
+                        f"{expected_lat_bytes / (1024**3):.2f} GB) in {time.perf_counter() - t_save:.1f}s",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    print(f"[fast-cosmos3] Warning: failed to save WanVAE disk cache: {exc}", flush=True)
+
+        # Offload frozen WanVAE from GPU (val latents are already cached from initial val!)
+        if (
+            getattr(backbone_extractor, "vae", None) is not None
+            and getattr(args, "dump_features_dir", None) is None
+        ):
+            backbone_extractor.vae.to("cpu")
+        if hasattr(train_dataset, "_ram_ep_frames"):
+            train_dataset._ram_ep_frames.clear()
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        lat_gb = pre_latents.numel() * 2 / (1024**3)
+        lat_loc = "cpu"
+        if (
+            device.type == "cuda"
+            and getattr(args, "gpu_resident_latents", True)
+            and lat_gb < 5.5
+            and getattr(args, "dump_features_dir", None) is None
+        ):
+            try:
+                pre_latents = pre_latents.to(device=device)
+                lat_loc = "cuda"
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                lat_loc = "cpu"
+        if lat_loc == "cpu" and device.type == "cuda":
+            try:
+                pre_latents = pre_latents.pin_memory()
+                lat_loc = "pinned-cpu"
+            except RuntimeError:
+                lat_loc = "cpu"
+
+        train_states_gpu = torch.stack(train_dataset._ram_states, dim=0).to(
+            device=device, dtype=torch.float32
+        )
+        train_actions_gpu = torch.stack(train_dataset._ram_actions, dim=0).to(
+            device=device, dtype=torch.float32
+        )
+        train_paddings_gpu = torch.stack(train_dataset._ram_paddings, dim=0).to(
+            device=device, dtype=torch.bool
+        )
+        if use_history_poses and getattr(train_dataset, "_ram_ep_states", None):
+            hist_rows: list[Tensor] = []
+            for ep_i, frame_i, _local_i in train_dataset.index_map:
+                ep_st = train_dataset._ram_ep_states[ep_i]
+                win = clamp_history_window_indices(
+                    frame_i, int(ep_st.shape[0]), train_dataset._cam_delta_indices
+                )
+                hist_rows.append(ep_st[win])
+            train_history_states_gpu = torch.stack(hist_rows, dim=0).to(device=device, dtype=torch.float32)
+        if args.critical_weight != 1.0 or args.idle_weight != 1.0:
+            train_weights_gpu = torch.tensor(
+                train_dataset._ram_sample_weights, device=device, dtype=torch.float32
+            )
+        print(
+            f"[fast-cosmos3] WanVAE latent cache ready: shape={tuple(pre_latents.shape)} ({lat_gb:.2f} GB on {lat_loc}) "
+            f"in {time.perf_counter() - t_pre:.1f}s.",
+            flush=True,
+        )
+
+    # Stage-1 Two-Stage Cosmos 3 feature dump mode (exits cleanly after writing disk features)
+    if getattr(args, "dump_features_dir", None) is not None:
+        if backbone_extractor is None:
+            raise ValueError("--dump-features-dir requires --online-backbone (e.g. cosmos3_edge)")
+        dump_cosmos3_adapted_features(
+            args,
+            backbone_extractor=backbone_extractor,
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            normalizer=normalizer,
+            device=device,
+            pre_latents=pre_latents,
+            train_eps=train_eps,
+            val_eps=val_eps,
+        )
+        return 0
 
     print(
         f"Starting training loop (max_steps={args.max_steps} optimizer updates, "
@@ -3587,7 +5511,11 @@ def main(argv: list[str] | None = None) -> int:
                 data_idx = 0
         return out_idxs
 
-    prefetch_pool = ThreadPoolExecutor(max_workers=1) if (is_online and not args.dry_run) else None
+    prefetch_pool = (
+        ThreadPoolExecutor(max_workers=1)
+        if (is_online and not args.dry_run and pre_latents is None)
+        else None
+    )
     prefetch_queue: list[Future[list[Any]]] = []
     if prefetch_pool is not None:
         for _ in range(2):
@@ -3602,11 +5530,274 @@ def main(argv: list[str] | None = None) -> int:
         backbone_extractor._online_ram_cache = {}
         backbone_extractor._ram_cache_full = False
 
+    num_flow_t = max(1, int(getattr(args, "num_flow_timesteps", 1)))
+    use_cudagraph_mark = bool(
+        args.compile_loss and device.type == "cuda" and not args.dry_run and compile_mode == "reduce-overhead"
+    )
+    log_loss_accum = torch.zeros((), device=device, dtype=torch.float32)
+    log_steps = 0
+
+    save_samples_milestones = _parse_sorted_int_list(getattr(args, "save_samples", ""))
+    save_minutes_milestones = _parse_sorted_float_list(getattr(args, "save_minutes", ""))
+    saved_sample_milestones: set[int] = set()
+    saved_minute_milestones: set[float] = set()
+
+    backend_val = args.backbone
+    if is_online:
+        b_k = args.online_backbone.replace("-", "_").lower()
+        if b_k == "cosmos3_super":
+            backend_val = "cosmos3_super"
+        elif b_k == "cosmos3_nano":
+            backend_val = "cosmos3_nano"
+        elif "cosmos3" in b_k:
+            backend_val = "cosmos3_edge"
+        elif any(k in b_k for k in ("cosmos2b", "cosmos_2b", "cosmos_t2", "cosmos")):
+            backend_val = "cosmos"
+        elif any(k in b_k for k in ("flux2", "flux")):
+            backend_val = "flux2_klein"
+
+    def _build_deployment_config(target_dir: Path, lora_weights_path: Path | None) -> dict[str, Any]:
+        state_dim_out = int(normalizer.state_mean.shape[0])
+        action_dim_out = int(normalizer.action_mean.shape[0])
+        cfg_out: dict[str, Any] = {
+            "type": "video_vam",
+            "backend": backend_val,
+            "device": "cuda",
+            "input_features": {
+                "observation.images.front": {"type": "VISUAL", "shape": [3, 480, 640]},
+                "observation.state": {"type": "STATE", "shape": [state_dim_out]},
+            },
+            "output_features": {"action": {"type": "ACTION", "shape": [action_dim_out]}},
+            "camera_key": "observation.images.front",
+            "action_seed": 0,
+            "online_trained": is_online,
+            "online_backbone": args.online_backbone if is_online else None,
+            "augmented": args.augment,
+            "train_stride": args.train_stride if is_online else None,
+        }
+        if "cosmos3" in backend_val:
+            resolved_lora_weights = (
+                str(lora_weights_path)
+                if (lora_weights_path is not None and lora_weights_path.is_file())
+                else (str(args.backbone_lora_weights) if args.backbone_lora_weights else None)
+            )
+            resolved_cfg_fps = (
+                float(backbone_extractor.config.fps)
+                if (backbone_extractor is not None and hasattr(backbone_extractor, "config"))
+                else (
+                    float(args.backbone_fps)
+                    if getattr(args, "backbone_fps", None) is not None
+                    else (float(dataset_contract.fps) if is_online else 10.0)
+                )
+            )
+            default_c3_ckpt = str(_default_cosmos3_checkpoint(backend_val))
+            cfg_quant = getattr(args, "backbone_quantize", "none")
+            cfg_out.update(
+                {
+                    "cosmos3_checkpoint": str(args.backbone_checkpoint or default_c3_ckpt),
+                    "cosmos3_layer": int(args.backbone_layer),
+                    "cosmos3_lora_weights": resolved_lora_weights,
+                    "cosmos3_lora_rank": args.backbone_lora_rank,
+                    "cosmos3_lora_alpha": args.backbone_lora_alpha,
+                    "cosmos3_lora_use_dora": bool(getattr(args, "backbone_lora_dora", False)),
+                    "cosmos3_quantization": None if cfg_quant in (None, "none") else cfg_quant,
+                    "cosmos3_prompt": args.backbone_prompt,
+                    "cosmos3_fps": resolved_cfg_fps,
+                    "cosmos3_image_height": int(getattr(args, "image_height", 480)),
+                    "cosmos3_image_width": int(getattr(args, "image_width", 640)),
+                    "history_size": int(args.history_size),
+                    "history_stride": int(args.history_stride),
+                    "history_offsets": list(parsed_history_offsets)
+                    if parsed_history_offsets is not None
+                    else None,
+                    "use_history_poses": use_history_poses,
+                    "history_pose_dim": history_pose_dim,
+                    "history_dropout_prob": float(getattr(args, "history_dropout_prob", 0.0)),
+                    "delta_actions": bool(args.delta_actions),
+                    "state_dim": state_dim_out,
+                    "state_feature_groups": str(args.state_feature_groups),
+                }
+            )
+        elif backend_val == "cosmos":
+            cfg_out.update(
+                {
+                    "cosmos_state_t": 2,
+                    "cosmos_context_transform": "none",
+                    "cosmos_checkpoint": str(
+                        args.backbone_checkpoint
+                        or (
+                            _default_vam_cache_dir()
+                            / "mimic-video-f2833903/video_backbone/v2w_pretrained_cosmos.pt"
+                        )
+                    ),
+                    "cosmos_lora_weights": str(args.backbone_lora_weights)
+                    if args.backbone_lora_weights
+                    else None,
+                    "cosmos_lora_rank": args.backbone_lora_rank,
+                    "cosmos_lora_alpha": args.backbone_lora_alpha,
+                }
+            )
+        elif backend_val == "flux2_klein":
+            cfg_out.update(
+                {
+                    "flux2_tap_location": "junction",
+                    "flux2_lora_weights": str(args.backbone_lora_weights)
+                    if args.backbone_lora_weights
+                    else None,
+                    "flux2_lora_rank": args.backbone_lora_rank,
+                    "flux2_lora_alpha": args.backbone_lora_alpha,
+                }
+            )
+        return cfg_out
+
+    def _save_milestone_deployment_dir(milestone_dir: Path, step_num: int, *, apply_ema: bool = True) -> None:
+        milestone_dir.mkdir(parents=True, exist_ok=True)
+        ema_ctx_ms = ema.average_parameters() if (apply_ema and ema is not None) else contextlib.nullcontext()
+        lora_dst: Path | None = None
+        with ema_ctx_ms:
+            save_weights_artifact(milestone_dir, "best", decoder.state_dict(), step_num, run_manifest)
+            if backbone_trainable_params and hasattr(backbone_extractor, "transformer"):
+                from lerobot.policies.vam.cosmos3_lora import save_cosmos3_lora
+
+                lora_dst = milestone_dir / "best_backbone_lora.safetensors"
+                save_cosmos3_lora(
+                    backbone_extractor.transformer,
+                    lora_dst,
+                    rank=args.backbone_lora_rank,
+                    alpha=args.backbone_lora_alpha,
+                    use_dora=bool(getattr(args, "backbone_lora_dora", False)),
+                )
+            elif args.backbone_lora_weights:
+                src_lora = Path(args.backbone_lora_weights).expanduser().resolve()
+                if src_lora.is_file():
+                    lora_dst = milestone_dir / "best_backbone_lora.safetensors"
+                    shutil.copy2(src_lora, lora_dst)
+        norm_src = args.output_dir / "normalizer.safetensors"
+        if norm_src.is_file():
+            shutil.copy2(norm_src, milestone_dir / "normalizer.safetensors")
+        else:
+            save_file(
+                normalizer.state_dict(),
+                str(milestone_dir / "normalizer.safetensors"),
+                metadata={"artifact": "smolvla_mean_std_normalizer", "source_split": "train"},
+            )
+        norm_json_src = args.output_dir / "normalizer.json"
+        if norm_json_src.is_file():
+            shutil.copy2(norm_json_src, milestone_dir / "normalizer.json")
+        ms_cfg = _build_deployment_config(milestone_dir, lora_dst)
+        (milestone_dir / "config.json").write_text(json.dumps(ms_cfg, indent=2) + "\n")
+        if use_vis_attn_res:
+            (milestone_dir / "visual_attnres_meta.json").write_text(
+                json.dumps(
+                    {
+                        "use_visual_attn_res": True,
+                        "backbone_tap_layers": list(tap_layers),
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+
+    def _promote_eval_snapshot(src_dir: Path, dst_dir: Path, *, promote_to_root: bool = False) -> None:
+        if dst_dir.exists():
+            shutil.rmtree(dst_dir)
+        shutil.copytree(src_dir, dst_dir)
+        dst_lora = dst_dir / "best_backbone_lora.safetensors"
+        dst_cfg = _build_deployment_config(dst_dir, dst_lora if dst_lora.is_file() else None)
+        (dst_dir / "config.json").write_text(json.dumps(dst_cfg, indent=2) + "\n")
+        if promote_to_root:
+            src_best = src_dir / "best.safetensors"
+            if src_best.is_file():
+                shutil.copy2(src_best, args.output_dir / "best.safetensors")
+            src_best_json = src_dir / "best.json"
+            if src_best_json.is_file():
+                shutil.copy2(src_best_json, args.output_dir / "best.json")
+            src_lora = src_dir / "best_backbone_lora.safetensors"
+            if src_lora.is_file():
+                shutil.copy2(src_lora, args.output_dir / "best_backbone_lora.safetensors")
+
+    saved_eval_dirs: dict[int, Path] = {}
+    eval_meta_by_step: dict[int, dict[str, Any]] = {}
+    best_minimax_step = 0
+    best_dircos_val = float("-inf")
+    best_dircos_step = 0
+
     while opt_step < args.max_steps:
-        optimizer.zero_grad()
-        accum_loss = 0.0
+        optimizer.zero_grad(set_to_none=True)
 
         for _micro_step in range(args.grad_accum_steps):
+            if pre_latents is not None:
+                assert (
+                    backbone_extractor is not None
+                    and train_states_gpu is not None
+                    and train_actions_gpu is not None
+                    and train_paddings_gpu is not None
+                )
+                b_idxs = _next_batch_indices()
+                b_idx_t = torch.tensor(b_idxs, device=device, dtype=torch.long)
+                states = train_states_gpu[b_idx_t]
+                actions = train_actions_gpu[b_idx_t]
+                action_is_pad = train_paddings_gpu[b_idx_t]
+                sample_w = train_weights_gpu[b_idx_t] if train_weights_gpu is not None else None
+                batch_history_states = (
+                    train_history_states_gpu[b_idx_t] if train_history_states_gpu is not None else None
+                )
+                p_idx = random.randrange(pre_latents.shape[0])
+                if pre_latents.is_cuda:
+                    latents_batch = pre_latents[p_idx, b_idx_t]
+                else:
+                    latents_batch = pre_latents[p_idx, b_idxs].to(device=device, non_blocking=True)
+                train_bb = bool(backbone_trainable_params)
+                if train_bb:
+                    with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+                        tapped = backbone_extractor.forward_transformer_blocks(latents_batch)
+                        contexts = _extract_tapped_context(
+                            tapped, tap_layers, use_visual_attn_res=use_vis_attn_res, device=device
+                        )
+                else:
+                    with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+                        tapped = backbone_extractor.forward_transformer_blocks(latents_batch)
+                        contexts = _extract_tapped_context(
+                            tapped, tap_layers, use_visual_attn_res=use_vis_attn_res, device=device
+                        )
+                if kinematics is not None:
+                    states = joints_to_cartesian(states, kinematics)
+                    actions = joints_to_cartesian(actions, kinematics)
+                else:
+                    states, actions_out, batch_history_states = apply_history_calibration_and_dropout(
+                        states,
+                        actions,
+                        batch_history_states,
+                        delta_actions=bool(args.delta_actions),
+                        offset_aug_deg=float(args.state_offset_aug_deg),
+                        state_dropout_prob=float(args.state_dropout_prob),
+                        history_dropout_prob=float(getattr(args, "history_dropout_prob", 0.0)),
+                    )
+                    assert actions_out is not None
+                    actions = actions_out
+                if use_cudagraph_mark:
+                    torch.compiler.cudagraph_mark_step_begin()
+                with torch.amp.autocast(
+                    device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
+                ):
+                    loss_kwargs: dict[str, Any] = {
+                        "state": states,
+                        "action": actions,
+                        "context": contexts,
+                        "action_is_pad": action_is_pad,
+                        "sample_weight": sample_w,
+                    }
+                    if batch_history_states is not None:
+                        loss_kwargs["history_poses"] = batch_history_states
+                        loss_kwargs["history_rel_times"] = history_rel_times_gpu
+                    if num_flow_t > 1:
+                        loss_kwargs["num_flow_timesteps"] = num_flow_t
+                    loss = flow_matching_loss_fn(**loss_kwargs)
+                loss_scaled = loss / args.grad_accum_steps
+                loss_scaled.backward()
+                log_loss_accum = log_loss_accum + loss.detach().float() / args.grad_accum_steps
+                continue
+
             if prefetch_pool is not None:
                 batch_items = prefetch_queue.pop(0).result()
                 prefetch_queue.append(prefetch_pool.submit(_fetch_batch, _next_batch_indices()))
@@ -3619,7 +5810,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             if is_online:
                 if args.dry_run:
-                    contexts = torch.randn(len(batch_items), num_tokens, input_channels, device=device)
+                    if use_vis_attn_res:
+                        contexts = torch.randn(
+                            len(batch_items), len(tap_layers), num_tokens, input_channels, device=device
+                        )
+                    else:
+                        contexts = torch.randn(len(batch_items), num_tokens, input_channels, device=device)
                 else:
                     assert backbone_extractor is not None
                     train_bb = bool(backbone_trainable_params)
@@ -3681,7 +5877,9 @@ def main(argv: list[str] | None = None) -> int:
                                                 lat_cache[b_item.sample_id] = lat_t.detach().cpu()
                             with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
                                 tapped = backbone_extractor.forward_transformer_blocks(latents_batch)
-                                contexts = tapped[args.backbone_layer].to(device=device)
+                                contexts = _extract_tapped_context(
+                                    tapped, tap_layers, use_visual_attn_res=use_vis_attn_res, device=device
+                                )
                         else:
                             with (
                                 torch.no_grad(),
@@ -3692,7 +5890,12 @@ def main(argv: list[str] | None = None) -> int:
                                 ):
                                     latents_batch = backbone_extractor.encode_latents(rgb_in)
                                     tapped = backbone_extractor.forward_transformer_blocks(latents_batch)
-                                    contexts = tapped[args.backbone_layer].to(device=device)
+                                    contexts = _extract_tapped_context(
+                                        tapped,
+                                        tap_layers,
+                                        use_visual_attn_res=use_vis_attn_res,
+                                        device=device,
+                                    )
                                 else:
                                     extracted_list = []
                                     for b_i in range(rgb_in.shape[0]):
@@ -3718,17 +5921,26 @@ def main(argv: list[str] | None = None) -> int:
             action_is_pad = torch.stack([item.action_is_pad for item in batch_items]).to(
                 device=device, dtype=torch.bool
             )
+            batch_history_states = (
+                torch.stack([item.history_states for item in batch_items]).to(
+                    device=device, dtype=torch.float32
+                )
+                if (use_history_poses and getattr(batch_items[0], "history_states", None) is not None)
+                else None
+            )
 
             if kinematics is not None:
                 states = joints_to_cartesian(states, kinematics)
                 actions = joints_to_cartesian(actions, kinematics)
             else:
-                states, actions_out = apply_calibration_and_dropout(
+                states, actions_out, batch_history_states = apply_history_calibration_and_dropout(
                     states,
                     actions,
+                    batch_history_states,
                     delta_actions=bool(args.delta_actions),
                     offset_aug_deg=float(args.state_offset_aug_deg),
                     state_dropout_prob=float(args.state_dropout_prob),
+                    history_dropout_prob=float(getattr(args, "history_dropout_prob", 0.0)),
                 )
                 assert actions_out is not None
                 actions = actions_out
@@ -3741,18 +5953,29 @@ def main(argv: list[str] | None = None) -> int:
                     dtype=torch.float32,
                 )
 
-            # Flow matching loss with strict padding masking (and optional critical/idle sample weights)
-            loss = flow_matching_loss_fn(
-                state=states,
-                action=actions,
-                context=contexts,
-                action_is_pad=action_is_pad,
-                sample_weight=sample_w,
-            )
+            # Flow matching loss under BF16 autocast with strict padding masking & optional sample weights
+            if use_cudagraph_mark:
+                torch.compiler.cudagraph_mark_step_begin()
+            with torch.amp.autocast(
+                device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
+            ):
+                loss_kwargs = {
+                    "state": states,
+                    "action": actions,
+                    "context": contexts,
+                    "action_is_pad": action_is_pad,
+                    "sample_weight": sample_w,
+                }
+                if batch_history_states is not None:
+                    loss_kwargs["history_poses"] = batch_history_states
+                    loss_kwargs["history_rel_times"] = history_rel_times_gpu
+                if num_flow_t > 1:
+                    loss_kwargs["num_flow_timesteps"] = num_flow_t
+                loss = flow_matching_loss_fn(**loss_kwargs)
 
             loss_scaled = loss / args.grad_accum_steps
             loss_scaled.backward()
-            accum_loss += float(loss.item()) / args.grad_accum_steps
+            log_loss_accum = log_loss_accum + loss.detach().float() / args.grad_accum_steps
 
         if args.grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
@@ -3760,25 +5983,54 @@ def main(argv: list[str] | None = None) -> int:
         optimizer.step()
         scheduler.step()
         opt_step += 1
-        if args.save_last_every > 0 and opt_step % args.save_last_every == 0:
-            save_weights_artifact(args.output_dir, "last", decoder.state_dict(), opt_step, run_manifest)
-            if backbone_trainable_params and hasattr(backbone_extractor, "transformer"):
-                from lerobot.policies.vam.cosmos3_lora import save_cosmos3_lora
+        if ema is not None:
+            ema.update(opt_step)
+        log_steps += 1
 
-                save_cosmos3_lora(
-                    backbone_extractor.transformer,
-                    args.output_dir / "last_backbone_lora.safetensors",
-                    rank=args.backbone_lora_rank,
-                    alpha=args.backbone_lora_alpha,
-                    use_dora=bool(getattr(args, "backbone_lora_dora", False)),
+        samples_seen = opt_step * args.batch_size * max(1, args.grad_accum_steps)
+        elapsed_min = (time.time() - start_time) / 60.0
+        for m_samples in save_samples_milestones:
+            if m_samples not in saved_sample_milestones and samples_seen >= m_samples:
+                ms_dir = args.output_dir / f"samples_{m_samples:07d}"
+                _save_milestone_deployment_dir(ms_dir, opt_step)
+                saved_sample_milestones.add(m_samples)
+                print(
+                    f"[smolexpert] Saved matched-sample deployment dir ({samples_seen:,} >= {m_samples:,} samples) -> {ms_dir}",
+                    flush=True,
                 )
+        for t_min in save_minutes_milestones:
+            if t_min not in saved_minute_milestones and elapsed_min >= t_min:
+                ms_dir = args.output_dir / f"minutes_{int(round(t_min)):02d}"
+                _save_milestone_deployment_dir(ms_dir, opt_step)
+                saved_minute_milestones.add(t_min)
+                print(
+                    f"[smolexpert] Saved matched-time deployment dir ({elapsed_min:.2f} >= {t_min:g} min) -> {ms_dir}",
+                    flush=True,
+                )
+        if args.save_last_every > 0 and opt_step % args.save_last_every == 0:
+            ema_ctx_last = ema.average_parameters() if ema is not None else contextlib.nullcontext()
+            with ema_ctx_last:
+                save_weights_artifact(args.output_dir, "last", decoder.state_dict(), opt_step, run_manifest)
+                if backbone_trainable_params and hasattr(backbone_extractor, "transformer"):
+                    from lerobot.policies.vam.cosmos3_lora import save_cosmos3_lora
+
+                    save_cosmos3_lora(
+                        backbone_extractor.transformer,
+                        args.output_dir / "last_backbone_lora.safetensors",
+                        rank=args.backbone_lora_rank,
+                        alpha=args.backbone_lora_alpha,
+                        use_dora=bool(getattr(args, "backbone_lora_dora", False)),
+                    )
 
         log_interval = 20 if is_online else max(1, args.val_every // 5)
         if opt_step % log_interval == 0 or opt_step == args.max_steps:
+            avg_loss = float((log_loss_accum / max(1, log_steps)).item())
+            log_loss_accum.zero_()
+            log_steps = 0
             current_lr = scheduler.get_last_lr()[0]
             elapsed = time.time() - start_time
             print(
-                f"Step {opt_step}/{args.max_steps} | Loss: {accum_loss:.4f} | "
+                f"Step {opt_step}/{args.max_steps} | Loss: {avg_loss:.4f} | "
                 f"LR: {current_lr:.2e} | Elapsed: {elapsed:.1f}s",
                 flush=True,
             )
@@ -3787,120 +6039,169 @@ def main(argv: list[str] | None = None) -> int:
         max_sec = getattr(args, "max_train_seconds", None)
         time_limit_reached = max_sec is not None and (time.time() - start_time) >= float(max_sec)
         if opt_step % args.val_every == 0 or opt_step == args.max_steps or time_limit_reached:
-            val_metrics = evaluate_validation(
-                decoder,
-                val_dataset,
-                device=device,
-                batch_size=args.batch_size,
-                num_steps=args.num_steps,
-                seed=args.seed,
-                val_flow_num_t=args.val_flow_num_t,
-                extractor=backbone_extractor,
-                kinematics=kinematics,
-            )
-            rmse = float(val_metrics["val_rmse"])
-            arm_rmse = float(val_metrics["arm_rmse_deg"])
-            gripper_rmse = float(val_metrics["gripper_rmse"])
-            h1 = float(val_metrics["val_h1"])
-            first5 = float(val_metrics["val_first5"])
-            first5_pooled = float(val_metrics["val_first5_pooled_rmse"])
-            flow = float(val_metrics["val_flow_loss"])
-
-            eval2_metrics = None
-            eval2_rmse, eval2_arm, eval2_grip, eval2_h1, eval2_first5, eval2_flow = (
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            if eval2_dataset is not None:
-                eval2_metrics = evaluate_validation(
+            ema_ctx_val = ema.average_parameters() if ema is not None else contextlib.nullcontext()
+            with ema_ctx_val:
+                val_metrics = evaluate_validation(
                     decoder,
-                    eval2_dataset,
+                    val_dataset,
                     device=device,
                     batch_size=args.batch_size,
                     num_steps=args.num_steps,
-                    seed=args.seed + 1000,
+                    seed=args.seed,
                     val_flow_num_t=args.val_flow_num_t,
+                    val_m_samples=val_m_samples,
                     extractor=backbone_extractor,
+                    kinematics=kinematics,
                 )
-                eval2_rmse = float(eval2_metrics["val_rmse"])
-                eval2_arm = float(eval2_metrics["arm_rmse_deg"])
-                eval2_grip = float(eval2_metrics["gripper_rmse"])
-                eval2_h1 = float(eval2_metrics["val_h1"])
-                eval2_first5 = float(eval2_metrics["val_first5"])
-                eval2_flow = float(eval2_metrics["val_flow_loss"])
+                rmse = float(val_metrics["val_rmse"])
+                arm_rmse = float(val_metrics["arm_rmse_deg"])
+                gripper_rmse = float(val_metrics["gripper_rmse"])
+                h1 = float(val_metrics["val_h1"])
+                first5 = float(val_metrics["val_first5"])
+                first5_pooled = float(val_metrics["val_first5_pooled_rmse"])
+                dir_cos = float(val_metrics["val_dir_cos"])
+                flow = float(val_metrics["val_flow_loss"])
 
-            select_val = float(val_metrics[args.select_metric])
-            is_best = early_stopping.update(select_val, opt_step)
-            marker = f" *** BEST ({args.select_metric}) ***" if is_best else ""
-            if eval2_dataset is not None:
-                print(
-                    f"[Eval @ {opt_step}] Eval-1 Val Loss: {flow:.4f} | RMSE: {rmse:.3f} (Arm: {arm_rmse:.3f}°, Grip: {gripper_rmse:.3f}) | H1: {h1:.3f} | First-5: {first5:.3f} "
-                    f"|| Eval-2 Val Loss: {eval2_flow:.4f} | RMSE: {eval2_rmse:.3f} (Arm: {eval2_arm:.3f}°, Grip: {eval2_grip:.3f}) | H1: {eval2_h1:.3f} | First-5: {eval2_first5:.3f} "
-                    f"(Patience: {early_stopping.bad_evaluations}/{early_stopping.patience}){marker}",
-                    flush=True,
+                eval2_metrics = None
+                eval2_rmse, eval2_arm, eval2_grip, eval2_h1, eval2_first5, eval2_dir_cos, eval2_flow = (
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
                 )
-            else:
-                cart_info = (
-                    f" | Cart: {val_metrics['cart_pos_mm']:.2f}mm" if "cart_pos_mm" in val_metrics else ""
-                )
-                print(
-                    f"[Eval @ {opt_step}] Val Loss: {flow:.4f} | RMSE: {rmse:.3f} (Arm: {arm_rmse:.3f}°, Grip: {gripper_rmse:.3f}){cart_info} | "
-                    f"H1: {h1:.3f} | First-5: {first5:.3f} "
-                    f"(Patience: {early_stopping.bad_evaluations}/{early_stopping.patience}){marker}",
-                    flush=True,
-                )
-
-            eval_record = {
-                "step": opt_step,
-                "val_rmse": rmse,
-                "val_h1": h1,
-                "val_first5": first5,
-                "val_first5_pooled_rmse": first5_pooled,
-                "arm_rmse_deg": arm_rmse,
-                "gripper_rmse": gripper_rmse,
-                "val_flow_loss": flow,
-                "eval1_rmse": rmse,
-                "eval1_h1": h1,
-                "eval1_first5": first5,
-                "eval1_flow_loss": flow,
-                "select_metric": args.select_metric,
-                "is_best": is_best,
-                "bad_evaluations": early_stopping.bad_evaluations,
-                "protocol": effective_protocol,
-            }
-            if eval2_dataset is not None:
-                eval_record.update(
-                    {
-                        "eval2_rmse": eval2_rmse,
-                        "eval2_arm_rmse_deg": eval2_arm,
-                        "eval2_gripper_rmse": eval2_grip,
-                        "eval2_h1": eval2_h1,
-                        "eval2_first5": eval2_first5,
-                        "eval2_flow_loss": eval2_flow,
-                    }
-                )
-            with open(args.output_dir / "metrics.jsonl", "a", encoding="utf-8") as f:
-                f.write(json.dumps(eval_record) + "\n")
-
-            if is_best:
-                save_weights_artifact(
-                    args.output_dir, "best", decoder.state_dict(), opt_step, run_manifest, metric=select_val
-                )
-                if backbone_trainable_params and hasattr(backbone_extractor, "transformer"):
-                    from lerobot.policies.vam.cosmos3_lora import save_cosmos3_lora
-
-                    save_cosmos3_lora(
-                        backbone_extractor.transformer,
-                        args.output_dir / "best_backbone_lora.safetensors",
-                        rank=args.backbone_lora_rank,
-                        alpha=args.backbone_lora_alpha,
-                        use_dora=bool(getattr(args, "backbone_lora_dora", False)),
+                if eval2_dataset is not None:
+                    eval2_metrics = evaluate_validation(
+                        decoder,
+                        eval2_dataset,
+                        device=device,
+                        batch_size=args.batch_size,
+                        num_steps=args.num_steps,
+                        seed=args.seed + 1000,
+                        val_flow_num_t=args.val_flow_num_t,
+                        extractor=backbone_extractor,
                     )
-                best_meta = {
+                    eval2_rmse = float(eval2_metrics["val_rmse"])
+                    eval2_arm = float(eval2_metrics["arm_rmse_deg"])
+                    eval2_grip = float(eval2_metrics["gripper_rmse"])
+                    eval2_h1 = float(eval2_metrics["val_h1"])
+                    eval2_first5 = float(eval2_metrics["val_first5"])
+                    eval2_dir_cos = float(eval2_metrics["val_dir_cos"])
+                    eval2_flow = float(eval2_metrics["val_flow_loss"])
+
+                mm_info: dict[str, Any] | None = None
+                if use_minimax and minimax_tracker is not None:
+                    eval_dir = args.output_dir / f"eval_{opt_step:06d}"
+                    _save_milestone_deployment_dir(eval_dir, opt_step, apply_ema=False)
+                    saved_eval_dirs[opt_step] = eval_dir
+                    if dir_cos > best_dircos_val:
+                        best_dircos_val = dir_cos
+                        best_dircos_step = opt_step
+                        _promote_eval_snapshot(
+                            eval_dir, args.output_dir / "best_dircos", promote_to_root=False
+                        )
+                    mm_info = minimax_tracker.record(
+                        step=opt_step,
+                        q_profile=val_metrics["q_1m_dc_step"],
+                        speed_ratio=float(val_metrics["val_speed_ratio"]),
+                        val_dir_cos=dir_cos,
+                        extra={
+                            "val_h1": h1,
+                            "val_first5": first5,
+                            "val_rmse": rmse,
+                            "val_flow_loss": flow,
+                            "val_dir_cos_mean_m": float(val_metrics["val_dir_cos_mean_m"]),
+                        },
+                    )
+                    (args.output_dir / "minimax_ranking.json").write_text(
+                        json.dumps(minimax_tracker.ranking_summary(), indent=2) + "\n"
+                    )
+                    is_best = bool(mm_info["is_new_best"])
+                    select_val = float(mm_info["best_score"])
+                    early_stopping.best_step = int(mm_info["best_step"])
+                    early_stopping.best_metric = float(mm_info["best_score"])
+                    early_stopping.bad_evaluations = int(mm_info["bad_evals"])
+                    early_stopping.should_stop = bool(mm_info["should_stop"])
+                else:
+                    select_val = float(val_metrics[args.select_metric])
+                    is_best = early_stopping.update(select_val, opt_step)
+
+                marker = f" *** BEST ({args.select_metric}) ***" if is_best else ""
+                mm_str = (
+                    f" | DirCos-M{val_m_samples}: {float(val_metrics['val_dir_cos_mean_m']):.3f}"
+                    f" | Spd: {float(val_metrics['val_speed_ratio']):.2f}"
+                    f" | MinimaxBest: @{mm_info['best_step']}({mm_info['best_score']:.4f})"
+                    if (use_minimax and mm_info is not None)
+                    else ""
+                )
+                if eval2_dataset is not None:
+                    print(
+                        f"[Eval @ {opt_step}] Eval-1 Val Loss: {flow:.4f} | RMSE: {rmse:.3f} (Arm: {arm_rmse:.3f}°, Grip: {gripper_rmse:.3f}) | H1: {h1:.3f} | First-5: {first5:.3f} | DirCos: {dir_cos:.3f}{mm_str} "
+                        f"|| Eval-2 Val Loss: {eval2_flow:.4f} | RMSE: {eval2_rmse:.3f} (Arm: {eval2_arm:.3f}°, Grip: {eval2_grip:.3f}) | H1: {eval2_h1:.3f} | First-5: {eval2_first5:.3f} | DirCos: {eval2_dir_cos:.3f} "
+                        f"(Patience: {early_stopping.bad_evaluations}/{early_stopping.patience}){marker}",
+                        flush=True,
+                    )
+                else:
+                    cart_info = (
+                        f" | Cart: {val_metrics['cart_pos_mm']:.2f}mm" if "cart_pos_mm" in val_metrics else ""
+                    )
+                    print(
+                        f"[Eval @ {opt_step}] Val Loss: {flow:.4f} | RMSE: {rmse:.3f} (Arm: {arm_rmse:.3f}°, Grip: {gripper_rmse:.3f}){cart_info} | "
+                        f"H1: {h1:.3f} | First-5: {first5:.3f} | DirCos: {dir_cos:.3f}{mm_str} "
+                        f"(Patience: {early_stopping.bad_evaluations}/{early_stopping.patience}){marker}",
+                        flush=True,
+                    )
+
+                eval_record: dict[str, Any] = {
+                    "step": opt_step,
+                    "val_rmse": rmse,
+                    "val_h1": h1,
+                    "val_first5": first5,
+                    "val_first5_pooled_rmse": first5_pooled,
+                    "arm_rmse_deg": arm_rmse,
+                    "gripper_rmse": gripper_rmse,
+                    "val_dir_cos": dir_cos,
+                    "val_flow_loss": flow,
+                    "eval1_rmse": rmse,
+                    "eval1_h1": h1,
+                    "eval1_first5": first5,
+                    "eval1_dir_cos": dir_cos,
+                    "eval1_flow_loss": flow,
+                    "select_metric": args.select_metric,
+                    "is_best": is_best,
+                    "bad_evaluations": early_stopping.bad_evaluations,
+                    "protocol": effective_protocol,
+                }
+                if use_minimax and mm_info is not None:
+                    eval_record.update(
+                        {
+                            "val_m_samples": int(val_m_samples),
+                            "val_dir_cos_mean_m": float(val_metrics["val_dir_cos_mean_m"]),
+                            "val_speed_ratio": float(val_metrics["val_speed_ratio"]),
+                            "q_1m_dc_step": val_metrics["q_1m_dc_step"],
+                            "q_mse_exec": val_metrics["q_mse_exec"],
+                            "minimax_best_step": int(mm_info["best_step"]),
+                            "minimax_best_score": float(mm_info["best_score"]),
+                        }
+                    )
+                if eval2_dataset is not None:
+                    eval_record.update(
+                        {
+                            "eval2_rmse": eval2_rmse,
+                            "eval2_arm_rmse_deg": eval2_arm,
+                            "eval2_gripper_rmse": eval2_grip,
+                            "eval2_h1": eval2_h1,
+                            "eval2_first5": eval2_first5,
+                            "eval2_dir_cos": eval2_dir_cos,
+                            "eval2_flow_loss": eval2_flow,
+                        }
+                    )
+                with open(args.output_dir / "metrics.jsonl", "a", encoding="utf-8") as f:
+                    f.write(json.dumps(eval_record) + "\n")
+
+                step_best_meta: dict[str, Any] = {
                     "step": opt_step,
                     "select_metric": args.select_metric,
                     "val_rmse": rmse,
@@ -3909,29 +6210,78 @@ def main(argv: list[str] | None = None) -> int:
                     "val_first5_pooled_rmse": first5_pooled,
                     "arm_rmse_deg": arm_rmse,
                     "gripper_rmse": gripper_rmse,
+                    "val_dir_cos": dir_cos,
                     "val_flow_loss": flow,
                     "eval1_rmse": rmse,
                     "eval1_h1": h1,
                     "eval1_first5": first5,
+                    "eval1_dir_cos": dir_cos,
                     "eval1_flow_loss": flow,
                     "backbone": args.backbone,
                     "protocol": effective_protocol,
                     "train_episodes": list(train_eps),
                     "val_episodes": list(val_eps),
                 }
+                if use_minimax and mm_info is not None:
+                    step_best_meta.update(
+                        {
+                            "val_m_samples": int(val_m_samples),
+                            "val_dir_cos_mean_m": float(val_metrics["val_dir_cos_mean_m"]),
+                            "val_speed_ratio": float(val_metrics["val_speed_ratio"]),
+                            "minimax_best_score": float(mm_info["best_score"]),
+                        }
+                    )
                 if eval2_dataset is not None:
-                    best_meta.update(
+                    step_best_meta.update(
                         {
                             "eval2_rmse": eval2_rmse,
                             "eval2_arm_rmse_deg": eval2_arm,
                             "eval2_gripper_rmse": eval2_grip,
                             "eval2_h1": eval2_h1,
                             "eval2_first5": eval2_first5,
+                            "eval2_dir_cos": eval2_dir_cos,
                             "eval2_flow_loss": eval2_flow,
                             "eval2_episodes": list(eval2_eps),
                         }
                     )
-                (args.output_dir / "best_metrics.json").write_text(json.dumps(best_meta, indent=2) + "\n")
+                eval_meta_by_step[opt_step] = step_best_meta
+
+                if use_minimax and mm_info is not None:
+                    win_step = int(mm_info["best_step"])
+                    if win_step != best_minimax_step and win_step in saved_eval_dirs:
+                        best_minimax_step = win_step
+                        _promote_eval_snapshot(
+                            saved_eval_dirs[win_step],
+                            args.output_dir / "best_minimax",
+                            promote_to_root=True,
+                        )
+                        win_meta = dict(eval_meta_by_step.get(win_step, step_best_meta))
+                        win_meta["minimax_best_score"] = float(mm_info["best_score"])
+                        (args.output_dir / "best_metrics.json").write_text(
+                            json.dumps(win_meta, indent=2) + "\n"
+                        )
+                elif is_best:
+                    save_weights_artifact(
+                        args.output_dir,
+                        "best",
+                        decoder.state_dict(),
+                        opt_step,
+                        run_manifest,
+                        metric=select_val,
+                    )
+                    if backbone_trainable_params and hasattr(backbone_extractor, "transformer"):
+                        from lerobot.policies.vam.cosmos3_lora import save_cosmos3_lora
+
+                        save_cosmos3_lora(
+                            backbone_extractor.transformer,
+                            args.output_dir / "best_backbone_lora.safetensors",
+                            rank=args.backbone_lora_rank,
+                            alpha=args.backbone_lora_alpha,
+                            use_dora=bool(getattr(args, "backbone_lora_dora", False)),
+                        )
+                    (args.output_dir / "best_metrics.json").write_text(
+                        json.dumps(step_best_meta, indent=2) + "\n"
+                    )
 
             decoder.train()
 
@@ -3959,18 +6309,37 @@ def main(argv: list[str] | None = None) -> int:
     if prefetch_pool is not None:
         prefetch_pool.shutdown(wait=False, cancel_futures=True)
 
-    # Save live final weights before loading best for final evaluation.
-    save_weights_artifact(args.output_dir, "last", decoder.state_dict(), opt_step, run_manifest)
-    if backbone_trainable_params and hasattr(backbone_extractor, "transformer"):
-        from lerobot.policies.vam.cosmos3_lora import save_cosmos3_lora
+    # Promote final winning minimax snapshot & prune temporary eval_XXXXXX directories.
+    if use_minimax and minimax_tracker is not None:
+        win_step = int(minimax_tracker.best_step)
+        if win_step in saved_eval_dirs:
+            _promote_eval_snapshot(
+                saved_eval_dirs[win_step],
+                args.output_dir / "best_minimax",
+                promote_to_root=True,
+            )
+            if win_step in eval_meta_by_step:
+                (args.output_dir / "best_metrics.json").write_text(
+                    json.dumps(eval_meta_by_step[win_step], indent=2) + "\n"
+                )
+        for _ev_step, ev_dir in saved_eval_dirs.items():
+            if ev_dir.exists() and ev_dir.name.startswith("eval_"):
+                shutil.rmtree(ev_dir, ignore_errors=True)
 
-        save_cosmos3_lora(
-            backbone_extractor.transformer,
-            args.output_dir / "last_backbone_lora.safetensors",
-            rank=args.backbone_lora_rank,
-            alpha=args.backbone_lora_alpha,
-            use_dora=bool(getattr(args, "backbone_lora_dora", False)),
-        )
+    # Save final weights (EMA when enabled) before loading best for final evaluation.
+    ema_ctx_final = ema.average_parameters() if ema is not None else contextlib.nullcontext()
+    with ema_ctx_final:
+        save_weights_artifact(args.output_dir, "last", decoder.state_dict(), opt_step, run_manifest)
+        if backbone_trainable_params and hasattr(backbone_extractor, "transformer"):
+            from lerobot.policies.vam.cosmos3_lora import save_cosmos3_lora
+
+            save_cosmos3_lora(
+                backbone_extractor.transformer,
+                args.output_dir / "last_backbone_lora.safetensors",
+                rank=args.backbone_lora_rank,
+                alpha=args.backbone_lora_alpha,
+                use_dora=bool(getattr(args, "backbone_lora_dora", False)),
+            )
 
     # Final evaluation of best checkpoint on both Eval-1 and Eval-2
     if best_checkpoint_path.is_file():
@@ -4030,6 +6399,7 @@ def main(argv: list[str] | None = None) -> int:
             "val_first5_pooled_rmse": float(final_eval1["val_first5_pooled_rmse"]),
             "arm_rmse_deg": float(final_eval1["arm_rmse_deg"]),
             "gripper_rmse": float(final_eval1["gripper_rmse"]),
+            "val_dir_cos": float(final_eval1["val_dir_cos"]),
             "val_flow_loss": float(final_eval1["val_flow_loss"]),
             "per_joint_rmse_deg": final_eval1["per_joint_rmse_deg"],
             "episodes": list(val_eps),
@@ -4044,6 +6414,7 @@ def main(argv: list[str] | None = None) -> int:
             "val_first5_pooled_rmse": float(final_eval2["val_first5_pooled_rmse"]),
             "arm_rmse_deg": float(final_eval2["arm_rmse_deg"]),
             "gripper_rmse": float(final_eval2["gripper_rmse"]),
+            "val_dir_cos": float(final_eval2["val_dir_cos"]),
             "val_flow_loss": float(final_eval2["val_flow_loss"]),
             "per_joint_rmse_deg": final_eval2["per_joint_rmse_deg"],
             "episodes": list(eval2_eps),
@@ -4057,8 +6428,14 @@ def main(argv: list[str] | None = None) -> int:
         "total_steps": opt_step,
         "best_step": early_stopping.best_step,
         "select_metric": args.select_metric,
+        "val_m_samples": val_m_samples,
         "best_select_metric": early_stopping.best_metric,
+        "best_dircos_step": best_dircos_step if use_minimax else early_stopping.best_step,
+        "best_dircos_val": round(best_dircos_val, 4)
+        if use_minimax and best_dircos_step > 0
+        else float(final_eval1["val_dir_cos"]),
         "best_val_rmse": float(final_eval1["val_rmse"]),
+        "best_val_dir_cos": float(final_eval1["val_dir_cos"]),
         "best_val_flow_loss": float(final_eval1["val_flow_loss"]),
         "total_time_seconds": total_time,
         "backbone": args.backbone,
@@ -4076,51 +6453,22 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"  Trajectory RMSE: {float(final_eval1['val_rmse']):.3f} | Arm RMSE: {float(final_eval1['arm_rmse_deg']):.3f}° | "
         f"Gripper RMSE: {float(final_eval1['gripper_rmse']):.3f} | H1: {float(final_eval1['val_h1']):.3f} | "
-        f"First-5 (Mean): {float(final_eval1['val_first5']):.3f} | First-5 (Pooled): {float(final_eval1['val_first5_pooled_rmse']):.3f}"
+        f"First-5 (Mean): {float(final_eval1['val_first5']):.3f} | First-5 (Pooled): {float(final_eval1['val_first5_pooled_rmse']):.3f} | "
+        f"DirCos: {float(final_eval1['val_dir_cos']):.3f}"
     )
     if final_eval2 is not None:
         print(f"Eval-Set 2 (New Benchmark, eps {eval2_eps[0]}..{eval2_eps[-1]}):")
         print(
             f"  Trajectory RMSE: {float(final_eval2['val_rmse']):.3f} | Arm RMSE: {float(final_eval2['arm_rmse_deg']):.3f}° | "
             f"Gripper RMSE: {float(final_eval2['gripper_rmse']):.3f} | H1: {float(final_eval2['val_h1']):.3f} | "
-            f"First-5 (Mean): {float(final_eval2['val_first5']):.3f} | First-5 (Pooled): {float(final_eval2['val_first5_pooled_rmse']):.3f}"
+            f"First-5 (Mean): {float(final_eval2['val_first5']):.3f} | First-5 (Pooled): {float(final_eval2['val_first5_pooled_rmse']):.3f} | "
+            f"DirCos: {float(final_eval2['val_dir_cos']):.3f}"
         )
     print("=" * 80 + "\n")
     run_manifest["status"] = "completed"
     atomic_write_json(args.output_dir / "run_manifest.json", run_manifest)
 
-    backend_val = args.backbone
-    if is_online:
-        b_k = args.online_backbone.replace("-", "_").lower()
-        if b_k == "cosmos3_super":
-            backend_val = "cosmos3_super"
-        elif b_k == "cosmos3_nano":
-            backend_val = "cosmos3_nano"
-        elif "cosmos3" in b_k:
-            backend_val = "cosmos3_edge"
-        elif any(k in b_k for k in ("cosmos2b", "cosmos_2b", "cosmos_t2", "cosmos")):
-            backend_val = "cosmos"
-        elif any(k in b_k for k in ("flux2", "flux")):
-            backend_val = "flux2_klein"
-
-    state_dim_out = int(normalizer.state_mean.shape[0])
-    action_dim_out = int(normalizer.action_mean.shape[0])
-    deployment_cfg = {
-        "type": "video_vam",
-        "backend": backend_val,
-        "device": "cuda",
-        "input_features": {
-            "observation.images.front": {"type": "VISUAL", "shape": [3, 480, 640]},
-            "observation.state": {"type": "STATE", "shape": [state_dim_out]},
-        },
-        "output_features": {"action": {"type": "ACTION", "shape": [action_dim_out]}},
-        "camera_key": "observation.images.front",
-        "action_seed": 0,
-        "online_trained": is_online,
-        "online_backbone": args.online_backbone if is_online else None,
-        "augmented": args.augment,
-        "train_stride": args.train_stride if is_online else None,
-    }
+    final_lora_path: Path | None = None
     if "cosmos3" in backend_val:
         trained_bb_lora = args.output_dir / "best_backbone_lora.safetensors"
         if not trained_bb_lora.is_file():
@@ -4128,73 +6476,25 @@ def main(argv: list[str] | None = None) -> int:
         if not backbone_trainable_params and args.backbone_lora_weights:
             src_lora = Path(args.backbone_lora_weights).expanduser().resolve()
             if src_lora.is_file() and not trained_bb_lora.is_file():
-                import shutil
-
                 dst_lora = args.output_dir / "best_backbone_lora.safetensors"
                 shutil.copy2(src_lora, dst_lora)
                 trained_bb_lora = dst_lora
-        resolved_lora_weights = (
-            str(trained_bb_lora)
-            if trained_bb_lora.is_file()
-            else (str(args.backbone_lora_weights) if args.backbone_lora_weights else None)
-        )
-        resolved_cfg_fps = (
-            float(backbone_extractor.config.fps)
-            if (backbone_extractor is not None and hasattr(backbone_extractor, "config"))
-            else (
-                float(args.backbone_fps)
-                if getattr(args, "backbone_fps", None) is not None
-                else (float(dataset_contract.fps) if is_online else 10.0)
-            )
-        )
-        default_c3_ckpt = str(_default_cosmos3_checkpoint(backend_val))
-        cfg_quant = getattr(args, "backbone_quantize", "none")
-        deployment_cfg.update(
-            {
-                "cosmos3_checkpoint": str(args.backbone_checkpoint or default_c3_ckpt),
-                "cosmos3_layer": args.backbone_layer,
-                "cosmos3_lora_weights": resolved_lora_weights,
-                "cosmos3_lora_rank": args.backbone_lora_rank,
-                "cosmos3_lora_alpha": args.backbone_lora_alpha,
-                "cosmos3_lora_use_dora": bool(getattr(args, "backbone_lora_dora", False)),
-                "cosmos3_quantization": None if cfg_quant in (None, "none") else cfg_quant,
-                "cosmos3_prompt": args.backbone_prompt,
-                "cosmos3_fps": resolved_cfg_fps,
-                "history_size": int(args.history_size),
-                "delta_actions": bool(args.delta_actions),
-                "state_dim": int(normalizer.state_mean.shape[0]),
-                "state_feature_groups": str(args.state_feature_groups),
-            }
-        )
-    elif backend_val == "cosmos":
-        deployment_cfg.update(
-            {
-                "cosmos_state_t": 2,
-                "cosmos_context_transform": "none",
-                "cosmos_checkpoint": str(
-                    args.backbone_checkpoint
-                    or (
-                        _default_vam_cache_dir()
-                        / "mimic-video-f2833903/video_backbone/v2w_pretrained_cosmos.pt"
-                    )
-                ),
-                "cosmos_lora_weights": str(args.backbone_lora_weights)
-                if args.backbone_lora_weights
-                else None,
-                "cosmos_lora_rank": args.backbone_lora_rank,
-                "cosmos_lora_alpha": args.backbone_lora_alpha,
-            }
-        )
-    elif backend_val == "flux2_klein":
-        deployment_cfg.update(
-            {
-                "flux2_tap_location": "junction",
-                "flux2_lora_weights": str(args.backbone_lora_weights) if args.backbone_lora_weights else None,
-                "flux2_lora_rank": args.backbone_lora_rank,
-                "flux2_lora_alpha": args.backbone_lora_alpha,
-            }
-        )
+        if trained_bb_lora.is_file():
+            final_lora_path = trained_bb_lora
+
+    deployment_cfg = _build_deployment_config(args.output_dir, final_lora_path)
     (args.output_dir / "config.json").write_text(json.dumps(deployment_cfg, indent=2) + "\n")
+    if use_vis_attn_res:
+        (args.output_dir / "visual_attnres_meta.json").write_text(
+            json.dumps(
+                {
+                    "use_visual_attn_res": True,
+                    "backbone_tap_layers": list(tap_layers),
+                },
+                indent=2,
+            )
+            + "\n"
+        )
 
     print(f"Training finished in {total_time:.1f}s. Summary written to {args.output_dir}")
     return 0

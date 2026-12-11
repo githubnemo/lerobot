@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import math
+import os
 import threading
 import time
 import warnings
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.nn.functional as F  # noqa: N812
 from huggingface_hub import hf_hub_download
 from safetensors import safe_open
 from torch import Tensor, nn
@@ -27,6 +29,11 @@ from torch import Tensor, nn
 from ..common.flow_matching import euler_integrate, sample_time_beta
 from ..common.vla_utils import create_sinusoidal_pos_embedding
 from ..smolvla.smolvlm_with_expert import apply_rope, get_intermediate_size
+from .triton_kernels import (
+    triton_fused_add_rms_norm,
+    triton_prefix_causal_flash_attn,
+    triton_weighted_flow_mse,
+)
 
 SMOLVLA_CHECKPOINT = "lerobot/smolvla_base"
 SMOLVLM_CONFIG = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
@@ -56,7 +63,9 @@ def cuda_graph_shape_eligible(
         and len(state_shape) in (2, 3)
         and state_shape[0] == 1
         and state_shape[-1] == expected_state_dim
-        and context_shape == CUDA_GRAPH_CONTEXT_SHAPE
+        and len(context_shape) == 3
+        and context_shape[0] == 1
+        and context_shape[1] > 0
         and noise_shape == (1, ACTION_HORIZON, max_action_dim)
     )
 
@@ -215,10 +224,20 @@ class SmolExpertPrefixKVCache:
 
     keys: tuple[Tensor, ...]
     values: tuple[Tensor, ...]
+    pose_keys: tuple[Tensor, ...] | None = None
+    pose_values: tuple[Tensor, ...] | None = None
 
     def __post_init__(self) -> None:
         if not self.keys or len(self.keys) != len(self.values):
             raise ValueError("prefix K/V cache must contain one key and value tensor per expert layer")
+        if (self.pose_keys is None) != (self.pose_values is None):
+            raise ValueError("pose_keys and pose_values must either both be set or both be None")
+        if (
+            self.pose_keys is not None
+            and self.pose_values is not None
+            and (len(self.pose_keys) != len(self.keys) or len(self.pose_values) != len(self.values))
+        ):
+            raise ValueError("pose K/V cache must contain one key and value tensor per expert layer")
 
 
 class _ExpertDenoiseLoop(nn.Module):
@@ -389,10 +408,10 @@ class CosmosPrefixAdapter(nn.Module):
                 f"got {tuple(context.shape)}"
             )
         # Validation runs outside autocast, so normalize the cached feature dtype at
-        # this module boundary before LayerNorm/Linear consume it. Training receives
-        # the same effective dtype through autocast, while checkpoint-loaded expert
-        # parameters retain their pretrained dtype.
-        context = context.to(dtype=self.norm.weight.dtype)
+        # this module boundary before LayerNorm/Linear consume it. Under autocast,
+        # keep the autocast dtype (e.g. bf16) instead of upcasting activations to fp32.
+        if not torch.is_autocast_enabled(context.device.type):
+            context = context.to(dtype=self.norm.weight.dtype)
         return self.projection(self.norm(context))
 
 
@@ -456,6 +475,12 @@ class SmolExpertActionDecoder(nn.Module):
         min_period: float = 4e-3,
         max_period: float = 4.0,
         rope_theta: float = 100_000.0,
+        num_visual_layers: int = 1,
+        use_visual_attn_res: bool = False,
+        history_pose_dim: int = 0,
+        history_offsets: tuple[int, ...] | list[int] | None = None,
+        history_fps: float = 30.0,
+        enable_state_pred_head: bool = False,
     ) -> None:
         super().__init__()
         if num_steps <= 0 or max_action_dim < ACTION_DIM or max_state_dim < ACTION_DIM:
@@ -464,6 +489,10 @@ class SmolExpertActionDecoder(nn.Module):
             raise ValueError("attention head count must be divisible by key/value head count")
         if kv_dim != num_key_value_heads * head_dim:
             raise ValueError("kv_dim must equal num_key_value_heads * head_dim")
+        if int(num_visual_layers) < 1:
+            raise ValueError(f"num_visual_layers must be >= 1, got {num_visual_layers}")
+        if int(history_pose_dim) < 0:
+            raise ValueError(f"history_pose_dim must be >= 0, got {history_pose_dim}")
         self.normalizer = normalizer
         self.state_dim = int(normalizer.state_mean.shape[0]) if normalizer is not None else ACTION_DIM
         self.action_dim = int(normalizer.action_mean.shape[0]) if normalizer is not None else ACTION_DIM
@@ -494,6 +523,59 @@ class SmolExpertActionDecoder(nn.Module):
         self.min_period = min_period
         self.max_period = max_period
         self.rope_theta = rope_theta
+        self.num_visual_layers = int(num_visual_layers)
+        self.use_visual_attn_res = bool(use_visual_attn_res) and self.num_visual_layers > 1
+        self._cross_attn_layer_map: dict[int, int] = {}
+        if self.use_visual_attn_res:
+            cross_idx = 0
+            for layer_index in range(len(self.expert.layers)):
+                is_self_attention = (
+                    self.self_attn_every_n_layers > 0 and layer_index % self.self_attn_every_n_layers == 0
+                )
+                if not is_self_attention:
+                    self._cross_attn_layer_map[layer_index] = cross_idx
+                    cross_idx += 1
+            num_cross_layers = max(1, cross_idx)
+            # Zero-init alpha guarantees exact step-0 identity (< 1e-5) with single-layer primary tap (-1).
+            self.visual_attnres_alpha: nn.Parameter | None = nn.Parameter(
+                torch.zeros(num_cross_layers, dtype=torch.float32)
+            )
+            self.visual_attnres_logits: nn.Parameter | None = nn.Parameter(
+                torch.zeros(num_cross_layers, self.num_visual_layers, dtype=torch.float32)
+            )
+        else:
+            self.visual_attnres_alpha = None
+            self.visual_attnres_logits = None
+        self.history_pose_dim = int(history_pose_dim)
+        self.history_offsets: tuple[int, ...] = (
+            tuple(int(o) for o in history_offsets) if history_offsets is not None else ()
+        )
+        self.history_fps = float(history_fps) if float(history_fps) > 0 else 30.0
+        self.enable_state_pred_head = bool(enable_state_pred_head)
+        if self.history_pose_dim > 0:
+            pose_in_dim = 3 * self.history_pose_dim + 1
+            self.history_pose_proj: nn.Sequential | None = nn.Sequential(
+                nn.Linear(pose_in_dim, prefix_hidden_size),
+                nn.SiLU(),
+                nn.Linear(prefix_hidden_size, prefix_hidden_size),
+            )
+            # Zero-init final layer guarantees exact step-0 identity vs history_pose_dim=0.
+            nn.init.zeros_(self.history_pose_proj[-1].weight)
+            nn.init.zeros_(self.history_pose_proj[-1].bias)
+        else:
+            self.history_pose_proj = None
+        if self.enable_state_pred_head:
+            hidden_mid = max(16, prefix_hidden_size // 2)
+            self.state_pred_pool: nn.Linear | None = nn.Linear(prefix_hidden_size, 1)
+            self.state_pred_head: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(prefix_hidden_size),
+                nn.Linear(prefix_hidden_size, hidden_mid),
+                nn.SiLU(),
+                nn.Linear(hidden_mid, self.state_dim),
+            )
+        else:
+            self.state_pred_pool = None
+            self.state_pred_head = None
         self.loaded_checkpoint_digests: dict[str, str] = {}
         self._cuda_graph_runner: _ExpertCudaGraphRunner | None = None
         self._cuda_graph_disabled = False
@@ -532,6 +614,33 @@ class SmolExpertActionDecoder(nn.Module):
         **kwargs: Any,
     ) -> SmolExpertActionDecoder:
         """Construct the trainer's decoder and load its custom training artifact."""
+        # Auto-detect optional architecture extensions from checkpoint header if not explicitly set.
+        need_probe = any(
+            k not in kwargs for k in ("use_visual_attn_res", "history_pose_dim", "enable_state_pred_head")
+        )
+        if need_probe:
+            ckpt_path = resolve_checkpoint(checkpoint)
+            with safe_open(str(ckpt_path), framework="pt", device="cpu") as handle:
+                ckpt_keys = set(handle.keys())
+                if "use_visual_attn_res" not in kwargs:
+                    for cand_k in ("visual_attnres_logits", "model.visual_attnres_logits"):
+                        if cand_k in ckpt_keys:
+                            t_shape = handle.get_slice(cand_k).get_shape()
+                            kwargs["use_visual_attn_res"] = True
+                            kwargs["num_visual_layers"] = int(t_shape[-1])
+                            break
+                if "history_pose_dim" not in kwargs:
+                    for cand_k in ("history_pose_proj.0.weight", "model.history_pose_proj.0.weight"):
+                        if cand_k in ckpt_keys:
+                            in_dim = int(handle.get_slice(cand_k).get_shape()[-1])
+                            if in_dim > 1 and (in_dim - 1) % 3 == 0:
+                                kwargs["history_pose_dim"] = (in_dim - 1) // 3
+                            break
+                if "enable_state_pred_head" not in kwargs:
+                    for cand_k in ("state_pred_head.0.weight", "model.state_pred_head.0.weight"):
+                        if cand_k in ckpt_keys:
+                            kwargs["enable_state_pred_head"] = True
+                            break
         # The custom artifact is read on CPU before the complete decoder is moved to its
         # requested device; assign=True preserves the trainer's mixed parameter dtypes.
         decoder = cls.from_pretrained(
@@ -559,6 +668,27 @@ class SmolExpertActionDecoder(nn.Module):
         self.context_adapter.requires_grad_(True)
         self.prefix_key_projection.requires_grad_(True)
         self.prefix_value_projection.requires_grad_(True)
+        if self.visual_attnres_alpha is not None:
+            self.visual_attnres_alpha.requires_grad_(True)
+        if self.visual_attnres_logits is not None:
+            self.visual_attnres_logits.requires_grad_(True)
+        if self.history_pose_proj is not None:
+            self.history_pose_proj.requires_grad_(True)
+        if self.state_pred_pool is not None:
+            self.state_pred_pool.requires_grad_(True)
+        if self.state_pred_head is not None:
+            self.state_pred_head.requires_grad_(True)
+
+    def get_config_metadata(self) -> dict[str, Any]:
+        """Return serializable architecture metadata for checkpoint configs & manifests."""
+        return {
+            "history_pose_dim": self.history_pose_dim,
+            "history_offsets": list(self.history_offsets),
+            "history_fps": self.history_fps,
+            "enable_state_pred_head": self.enable_state_pred_head,
+            "num_visual_layers": self.num_visual_layers,
+            "use_visual_attn_res": self.use_visual_attn_res,
+        }
 
     def load_pretrained_checkpoint(self, checkpoint: str | Path) -> dict[str, str]:
         """Strictly load the expert and SmolVLA action/state projections."""
@@ -623,6 +753,160 @@ class SmolExpertActionDecoder(nn.Module):
             return value
         return torch.nn.functional.pad(value, (0, width - value.shape[-1]))
 
+    @staticmethod
+    def _match_linear_dtype(x: Tensor, weight: Tensor) -> Tensor:
+        """Match linear input dtype to weight outside autocast; keep autocast dtype under autocast."""
+        if torch.is_autocast_enabled(x.device.type):
+            return x
+        return x if x.dtype == weight.dtype else x.to(dtype=weight.dtype)
+
+    def encode_history_poses(
+        self,
+        history_poses: Tensor,
+        history_rel_times: Tensor | None = None,
+    ) -> Tensor:
+        """Encode ``T`` historical physical poses ``[B, T, D]`` into ``[B, T, prefix_hidden_size]``.
+
+        Encodes per-frame features ``[sin(q_rad), cos(q_rad), q_rad / pi, rel_t / 5.0]``.
+        The final linear layer is zero-initialized so step-0 output is identically zero.
+        """
+        if self.history_pose_proj is None:
+            raise RuntimeError("history_pose_proj is disabled (history_pose_dim == 0)")
+        if history_poses.ndim != 3 or history_poses.shape[-1] < self.history_pose_dim:
+            raise ValueError(
+                f"history_poses must have shape [B, T, >={self.history_pose_dim}], got {tuple(history_poses.shape)}"
+            )
+        bsz, t_len, _ = history_poses.shape
+        q_deg = history_poses[..., : self.history_pose_dim].float()
+        q_rad = q_deg * (math.pi / 180.0)
+        if history_rel_times is None:
+            if self.history_offsets and len(self.history_offsets) >= t_len:
+                offs = self.history_offsets[:t_len]
+                rel_t = torch.tensor(
+                    [float(o) / self.history_fps for o in offs],
+                    device=history_poses.device,
+                    dtype=torch.float32,
+                ).view(1, t_len)
+            else:
+                rel_t = torch.linspace(
+                    -1.0, 0.0, steps=t_len, device=history_poses.device, dtype=torch.float32
+                ).view(1, t_len)
+            rel_t = rel_t.expand(bsz, t_len)
+        else:
+            rel_t = history_rel_times.to(device=history_poses.device, dtype=torch.float32)
+            if rel_t.ndim == 1:
+                if rel_t.shape[0] != t_len:
+                    raise ValueError(f"history_rel_times length {rel_t.shape[0]} != history_poses T {t_len}")
+                rel_t = rel_t.view(1, t_len).expand(bsz, t_len)
+            elif rel_t.ndim == 2:
+                if rel_t.shape != (bsz, t_len):
+                    raise ValueError(f"history_rel_times shape {tuple(rel_t.shape)} != ({bsz}, {t_len})")
+            else:
+                raise ValueError(f"history_rel_times must be 1D or 2D, got shape {tuple(rel_t.shape)}")
+        feats = torch.cat(
+            [torch.sin(q_rad), torch.cos(q_rad), q_rad / math.pi, (rel_t / 5.0).unsqueeze(-1)],
+            dim=-1,
+        )
+        first_linear = self.history_pose_proj[0]
+        assert isinstance(first_linear, nn.Linear)
+        return self.history_pose_proj(self._match_linear_dtype(feats, first_linear.weight))
+
+    def build_visual_pose_context(
+        self,
+        context: Tensor,
+        *,
+        history_poses: Tensor | None = None,
+        history_rel_times: Tensor | None = None,
+    ) -> Tensor:
+        """Project visual context tokens and concatenate optional pose-history conditioning tokens."""
+        ctx = context[:, -1, :, :] if context.ndim == 4 else context
+        context_hidden = self.context_adapter(ctx)
+        if self.history_pose_proj is not None and history_poses is not None:
+            pose_tokens = self.encode_history_poses(history_poses, history_rel_times=history_rel_times)
+            return torch.cat([context_hidden, pose_tokens.to(dtype=context_hidden.dtype)], dim=1)
+        return context_hidden
+
+    def predict_state(
+        self,
+        context: Tensor,
+        *,
+        history_poses: Tensor | None = None,
+        history_rel_times: Tensor | None = None,
+    ) -> Tensor:
+        """Predict current physical 6-D arm+gripper state ``q_t`` from visual + past-pose context ONLY.
+
+        Used during Stage-2 temporal pretraining (current state ``q_t`` is strictly withheld).
+        Ignored during Stage-3 action flow-matching inference.
+        """
+        if self.state_pred_head is None or self.state_pred_pool is None:
+            raise RuntimeError("state_pred_head is disabled (enable_state_pred_head=False)")
+        ctx_tokens = self.build_visual_pose_context(
+            context,
+            history_poses=history_poses,
+            history_rel_times=history_rel_times,
+        )
+        attn_logits = self.state_pred_pool(self._match_linear_dtype(ctx_tokens, self.state_pred_pool.weight))
+        attn_weights = torch.softmax(attn_logits.float(), dim=1).to(dtype=ctx_tokens.dtype)
+        pooled = (ctx_tokens * attn_weights).sum(dim=1)
+        first_layer = self.state_pred_head[0]
+        assert hasattr(first_layer, "weight")
+        pred_norm = self.state_pred_head(self._match_linear_dtype(pooled, first_layer.weight)).float()
+        if self.normalizer is not None:
+            mean = self.normalizer.state_mean.to(device=pred_norm.device, dtype=torch.float32)
+            std = self.normalizer.state_std.to(device=pred_norm.device, dtype=torch.float32)
+            return pred_norm * std + mean
+        return pred_norm
+
+    def _build_pose_kv_per_layer(
+        self,
+        history_poses: Tensor,
+        history_rel_times: Tensor | None = None,
+    ) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...]]:
+        """Project ``T`` pose-history tokens into per-layer bias-free K/V tensors (exact 0 at step 0)."""
+        pose_tokens = self.encode_history_poses(history_poses, history_rel_times=history_rel_times)
+        bsz, t_len = pose_tokens.shape[:2]
+        pose_key = F.linear(
+            self._match_linear_dtype(pose_tokens, self.prefix_key_projection.weight),
+            self.prefix_key_projection.weight,
+        )
+        pose_val = F.linear(
+            self._match_linear_dtype(pose_tokens, self.prefix_value_projection.weight),
+            self.prefix_value_projection.weight,
+        )
+        positions = torch.arange(t_len, device=pose_key.device, dtype=torch.long)[None].expand(bsz, -1)
+        pose_key = apply_rope(
+            pose_key.reshape(bsz, t_len, self.num_key_value_heads, self.head_dim),
+            positions,
+            max_wavelength=self.rope_theta,
+        )
+        pose_val = pose_val.reshape(bsz, t_len, self.num_key_value_heads, self.head_dim)
+        pose_keys: list[Tensor] = []
+        pose_vals: list[Tensor] = []
+        k_flat: Tensor | None = None
+        v_flat: Tensor | None = None
+        for layer_index, layer in enumerate(self.expert.layers):
+            is_self_attention = (
+                self.self_attn_every_n_layers > 0 and layer_index % self.self_attn_every_n_layers == 0
+            )
+            if is_self_attention:
+                pk, pv = pose_key, pose_val
+            else:
+                if k_flat is None:
+                    k_flat = pose_key.reshape(bsz, t_len, self.kv_dim)
+                    v_flat = pose_val.reshape(bsz, t_len, self.kv_dim)
+                assert v_flat is not None
+                pk = F.linear(
+                    self._match_linear_dtype(k_flat, layer.self_attn.k_proj.weight),
+                    layer.self_attn.k_proj.weight,
+                ).reshape(bsz, t_len, self.num_key_value_heads, self.head_dim)
+                pv = F.linear(
+                    self._match_linear_dtype(v_flat, layer.self_attn.v_proj.weight),
+                    layer.self_attn.v_proj.weight,
+                ).reshape(bsz, t_len, self.num_key_value_heads, self.head_dim)
+            pose_keys.append(pk)
+            pose_vals.append(pv)
+        return tuple(pose_keys), tuple(pose_vals)
+
     def _prepare_prefix(self, state: Tensor, context: Tensor) -> tuple[Tensor, Tensor]:
         if state.ndim == 3:
             state = state[:, -1, :]
@@ -630,15 +914,20 @@ class SmolExpertActionDecoder(nn.Module):
             raise ValueError(
                 f"state must have shape [B, {self.state_dim}] or [B, 1, {self.state_dim}], got {tuple(state.shape)}"
             )
+        if context.ndim == 4:
+            # Primary tap is the last layer index (-1), e.g. L20 for taps [10, 15, 20].
+            context = context[:, -1, :, :]
         context_hidden = self.context_adapter(context)
         state_input = self._pad_action_or_state(self.normalizer.normalize_state(state), self.max_state_dim)
-        state_hidden = self.state_proj(state_input.to(dtype=self.state_proj.weight.dtype))[:, None, :]
+        state_hidden = self.state_proj(self._match_linear_dtype(state_input, self.state_proj.weight))[
+            :, None, :
+        ]
         prefix_hidden = torch.cat([context_hidden, state_hidden], dim=1)
         prefix_key = self.prefix_key_projection(
-            prefix_hidden.to(dtype=self.prefix_key_projection.weight.dtype)
+            self._match_linear_dtype(prefix_hidden, self.prefix_key_projection.weight)
         )
         prefix_value = self.prefix_value_projection(
-            prefix_hidden.to(dtype=self.prefix_value_projection.weight.dtype)
+            self._match_linear_dtype(prefix_hidden, self.prefix_value_projection.weight)
         )
         batch_size, prefix_length = prefix_key.shape[:2]
         positions = torch.arange(prefix_length, device=prefix_key.device, dtype=torch.long)[None].expand(
@@ -653,8 +942,185 @@ class SmolExpertActionDecoder(nn.Module):
             batch_size, prefix_length, self.num_key_value_heads, self.head_dim
         )
 
+    def _build_prefix_kv_visual_attnres(
+        self,
+        state: Tensor,
+        context: Tensor,
+        *,
+        history_poses: Tensor | None = None,
+        history_rel_times: Tensor | None = None,
+    ) -> SmolExpertPrefixKVCache:
+        """Build per-layer prefix K/V with zero-init Cross-Layer Visual AttnRes routing.
+
+        Accepts stacked multi-layer visual context ``[B, K_layers, S_vis, D]`` where index ``-1``
+        is the primary tap (e.g. L20). Each cross-attention layer ``l`` blends the ``K`` projected
+        visual contexts via ``ctx_eff = ctx_primary + alpha_l * (sum_k w_{l,k} * ctx_k - ctx_primary)``
+        where ``alpha_l`` starts at ``0.0`` and ``w_l = softmax(visual_attnres_logits[l])``.
+        """
+        if state.ndim == 3:
+            state = state[:, -1, :]
+        if state.ndim != 2 or state.shape[-1] != self.state_dim:
+            raise ValueError(
+                f"state must have shape [B, {self.state_dim}] or [B, 1, {self.state_dim}], got {tuple(state.shape)}"
+            )
+        if context.ndim != 4 or context.shape[1] != self.num_visual_layers:
+            raise ValueError(
+                f"Cross-Layer Visual AttnRes expects context shape [B, {self.num_visual_layers}, S_vis, "
+                f"{self.context_adapter.input_channels}], got {tuple(context.shape)}"
+            )
+        assert self.visual_attnres_alpha is not None and self.visual_attnres_logits is not None
+        batch_size, num_layers_k, seq_vis, channels = context.shape
+        prefix_length = seq_vis + 1
+
+        # Project all K visual layers once through the shared context adapter & K/V projections.
+        ctx_flat = context.reshape(batch_size * num_layers_k, seq_vis, channels)
+        ctx_hidden_flat = self.context_adapter(ctx_flat)
+        vis_key_flat = self.prefix_key_projection(
+            self._match_linear_dtype(ctx_hidden_flat, self.prefix_key_projection.weight)
+        )
+        vis_val_flat = self.prefix_value_projection(
+            self._match_linear_dtype(ctx_hidden_flat, self.prefix_value_projection.weight)
+        )
+        vis_pos = torch.arange(seq_vis, device=vis_key_flat.device, dtype=torch.long)[None].expand(
+            batch_size * num_layers_k, -1
+        )
+        vis_key_rope = apply_rope(
+            vis_key_flat.reshape(batch_size * num_layers_k, seq_vis, self.num_key_value_heads, self.head_dim),
+            vis_pos,
+            max_wavelength=self.rope_theta,
+        ).reshape(batch_size, num_layers_k, seq_vis, self.num_key_value_heads, self.head_dim)
+        vis_val = vis_val_flat.reshape(
+            batch_size, num_layers_k, seq_vis, self.num_key_value_heads, self.head_dim
+        )
+
+        # Project state token at position seq_vis.
+        state_input = self._pad_action_or_state(self.normalizer.normalize_state(state), self.max_state_dim)
+        state_hidden = self.state_proj(self._match_linear_dtype(state_input, self.state_proj.weight))[
+            :, None, :
+        ]
+        state_key_raw = self.prefix_key_projection(
+            self._match_linear_dtype(state_hidden, self.prefix_key_projection.weight)
+        )
+        state_val_raw = self.prefix_value_projection(
+            self._match_linear_dtype(state_hidden, self.prefix_value_projection.weight)
+        )
+        state_pos = torch.full((batch_size, 1), seq_vis, device=state_key_raw.device, dtype=torch.long)
+        state_key = apply_rope(
+            state_key_raw.reshape(batch_size, 1, self.num_key_value_heads, self.head_dim),
+            state_pos,
+            max_wavelength=self.rope_theta,
+        )
+        state_val = state_val_raw.reshape(batch_size, 1, self.num_key_value_heads, self.head_dim)
+
+        vis_key_primary = vis_key_rope[:, -1]
+        vis_val_primary = vis_val[:, -1]
+        primary_prefix_key = torch.cat([vis_key_primary, state_key], dim=1)
+        primary_prefix_val = torch.cat([vis_val_primary, state_val], dim=1)
+
+        keys: list[Tensor] = []
+        values: list[Tensor] = []
+        for layer_index, layer in enumerate(self.expert.layers):
+            is_self_attention = (
+                self.self_attn_every_n_layers > 0 and layer_index % self.self_attn_every_n_layers == 0
+            )
+            if is_self_attention:
+                key, value = primary_prefix_key, primary_prefix_val
+            else:
+                c_idx = self._cross_attn_layer_map[layer_index]
+                w_k = torch.softmax(self.visual_attnres_logits[c_idx].float(), dim=0).to(
+                    dtype=vis_key_rope.dtype
+                )
+                alpha_l = self.visual_attnres_alpha[c_idx].to(dtype=vis_key_rope.dtype)
+                # Affine combination across K layers commutes exactly with prefix K/V linear + RoPE.
+                w_view = w_k.view(1, num_layers_k, 1, 1, 1)
+                vis_key_mix = (vis_key_rope * w_view).sum(dim=1)
+                vis_val_mix = (vis_val * w_view).sum(dim=1)
+                vis_key_eff = vis_key_primary + alpha_l * (vis_key_mix - vis_key_primary)
+                vis_val_eff = vis_val_primary + alpha_l * (vis_val_mix - vis_val_primary)
+                key_input = torch.cat([vis_key_eff, state_key], dim=1).reshape(
+                    batch_size, prefix_length, self.kv_dim
+                )
+                value_input = torch.cat([vis_val_eff, state_val], dim=1).reshape(
+                    batch_size, prefix_length, self.kv_dim
+                )
+                key = layer.self_attn.k_proj(
+                    self._match_linear_dtype(key_input, layer.self_attn.k_proj.weight)
+                )
+                value = layer.self_attn.v_proj(
+                    self._match_linear_dtype(value_input, layer.self_attn.v_proj.weight)
+                )
+                key = key.reshape(batch_size, prefix_length, self.num_key_value_heads, self.head_dim)
+                value = value.reshape(batch_size, prefix_length, self.num_key_value_heads, self.head_dim)
+            keys.append(key)
+            values.append(value)
+        pose_keys: tuple[Tensor, ...] | None = None
+        pose_vals: tuple[Tensor, ...] | None = None
+        if self.history_pose_proj is not None and history_poses is not None:
+            pose_keys, pose_vals = self._build_pose_kv_per_layer(
+                history_poses, history_rel_times=history_rel_times
+            )
+        return SmolExpertPrefixKVCache(tuple(keys), tuple(values), pose_keys=pose_keys, pose_values=pose_vals)
+
+    def _build_prefix_kv(
+        self,
+        state: Tensor,
+        context: Tensor,
+        *,
+        history_poses: Tensor | None = None,
+        history_rel_times: Tensor | None = None,
+    ) -> SmolExpertPrefixKVCache:
+        """Build per-layer prefix K/V tensors (preserving autograd when grad is enabled)."""
+        if self.use_visual_attn_res and context.ndim == 4:
+            return self._build_prefix_kv_visual_attnres(
+                state,
+                context,
+                history_poses=history_poses,
+                history_rel_times=history_rel_times,
+            )
+        prefix_key, prefix_value = self._prepare_prefix(state, context)
+        keys: list[Tensor] = []
+        values: list[Tensor] = []
+        batch_size, prefix_length = prefix_key.shape[:2]
+        key_input: Tensor | None = None
+        value_input: Tensor | None = None
+        for layer_index, layer in enumerate(self.expert.layers):
+            is_self_attention = (
+                self.self_attn_every_n_layers > 0 and layer_index % self.self_attn_every_n_layers == 0
+            )
+            if is_self_attention:
+                key, value = prefix_key, prefix_value
+            else:
+                if key_input is None:
+                    key_input = prefix_key.reshape(batch_size, prefix_length, self.kv_dim)
+                    value_input = prefix_value.reshape(batch_size, prefix_length, self.kv_dim)
+                assert value_input is not None
+                key = layer.self_attn.k_proj(
+                    self._match_linear_dtype(key_input, layer.self_attn.k_proj.weight)
+                )
+                value = layer.self_attn.v_proj(
+                    self._match_linear_dtype(value_input, layer.self_attn.v_proj.weight)
+                )
+                key = key.reshape(batch_size, prefix_length, self.num_key_value_heads, self.head_dim)
+                value = value.reshape(batch_size, prefix_length, self.num_key_value_heads, self.head_dim)
+            keys.append(key)
+            values.append(value)
+        pose_keys: tuple[Tensor, ...] | None = None
+        pose_vals: tuple[Tensor, ...] | None = None
+        if self.history_pose_proj is not None and history_poses is not None:
+            pose_keys, pose_vals = self._build_pose_kv_per_layer(
+                history_poses, history_rel_times=history_rel_times
+            )
+        return SmolExpertPrefixKVCache(tuple(keys), tuple(values), pose_keys=pose_keys, pose_values=pose_vals)
+
     @torch.no_grad()
-    def prepare_prefix_kv(self, state: Tensor, context: Tensor) -> SmolExpertPrefixKVCache:
+    def prepare_prefix_kv(
+        self,
+        state: Tensor,
+        context: Tensor,
+        *,
+        history_poses: Tensor | None = None,
+        history_rel_times: Tensor | None = None,
+    ) -> SmolExpertPrefixKVCache:
         """Prepare exact per-layer prefix K/V tensors for reuse across denoising steps.
 
         The uncached path projects the prefix once for the self-attention layers and
@@ -663,29 +1129,33 @@ class SmolExpertActionDecoder(nn.Module):
         without changing dtypes, RoPE positions, or tensor values used by the
         decoder.  The returned cache is valid only for this state/context pair.
         """
-        prefix_key, prefix_value = self._prepare_prefix(state, context)
-        keys: list[Tensor] = []
-        values: list[Tensor] = []
-        for layer_index, layer in enumerate(self.expert.layers):
-            is_self_attention = (
-                self.self_attn_every_n_layers > 0 and layer_index % self.self_attn_every_n_layers == 0
-            )
-            if is_self_attention:
-                key, value = prefix_key, prefix_value
-            else:
-                batch_size, prefix_length = prefix_key.shape[:2]
-                key_input = prefix_key.reshape(batch_size, prefix_length, self.kv_dim)
-                value_input = prefix_value.reshape(batch_size, prefix_length, self.kv_dim)
-                key = layer.self_attn.k_proj(key_input.to(dtype=layer.self_attn.k_proj.weight.dtype))
-                value = layer.self_attn.v_proj(value_input.to(dtype=layer.self_attn.v_proj.weight.dtype))
-                key = key.reshape(batch_size, prefix_length, self.num_key_value_heads, self.head_dim)
-                value = value.reshape(batch_size, prefix_length, self.num_key_value_heads, self.head_dim)
-            keys.append(key)
-            values.append(value)
-        return SmolExpertPrefixKVCache(tuple(keys), tuple(values))
+        return self._build_prefix_kv(
+            state,
+            context,
+            history_poses=history_poses,
+            history_rel_times=history_rel_times,
+        )
 
     def _attention(self, query: Tensor, key: Tensor, value: Tensor, mask: Tensor | None = None) -> Tensor:
         groups = self.num_attention_heads // self.num_key_value_heads
+        if query.is_cuda and os.environ.get("LEROBOT_FAST_SDPA", "1") != "0":
+            q = query.transpose(1, 2)
+            k = key.transpose(1, 2)
+            v = value.transpose(1, 2)
+            attn_dtype = v.dtype
+            if q.dtype != attn_dtype:
+                q = q.to(attn_dtype)
+            if k.dtype != attn_dtype:
+                k = k.to(attn_dtype)
+            sdpa_mask = mask[:, None, :, :] if mask is not None else None
+            out = F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=sdpa_mask,
+                enable_gqa=(groups > 1),
+            )
+            return out.transpose(1, 2).reshape(query.shape[0], query.shape[1], -1)
         key = key.repeat_interleave(groups, dim=2)
         value = value.repeat_interleave(groups, dim=2)
         scores = torch.matmul(query.float().transpose(1, 2), key.float().transpose(1, 2).transpose(2, 3))
@@ -696,6 +1166,31 @@ class SmolExpertActionDecoder(nn.Module):
         output = torch.matmul(probabilities, value.transpose(1, 2))
         return output.transpose(1, 2).reshape(query.shape[0], query.shape[1], -1)
 
+    def _get_cached_causal_and_positions(
+        self, prefix_length: int, action_length: int, device: torch.device
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        cache = getattr(self, "_cached_step_tensors", None)
+        if cache is None:
+            cache = {}
+            self._cached_step_tensors = cache
+        key = (prefix_length, action_length, device)
+        entry = cache.get(key)
+        if entry is None:
+            causal = torch.cat(
+                [
+                    torch.ones(action_length, prefix_length, dtype=torch.bool, device=device),
+                    torch.tril(torch.ones(action_length, action_length, dtype=torch.bool, device=device)),
+                ],
+                dim=1,
+            )[None]
+            self_pos = torch.arange(
+                prefix_length, prefix_length + action_length, device=device, dtype=torch.long
+            )[None]
+            cross_pos = torch.arange(action_length, device=device, dtype=torch.long)[None]
+            entry = (causal, self_pos, cross_pos)
+            cache[key] = entry
+        return entry
+
     def _vector_field(
         self,
         prefix: tuple[Tensor, Tensor] | SmolExpertPrefixKVCache,
@@ -705,7 +1200,7 @@ class SmolExpertActionDecoder(nn.Module):
         cached_prefix = isinstance(prefix, SmolExpertPrefixKVCache)
         if not cached_prefix:
             prefix_key, prefix_value = prefix
-        action_emb = self.action_in_proj(noisy_action.to(dtype=self.action_in_proj.weight.dtype))
+        action_emb = self.action_in_proj(self._match_linear_dtype(noisy_action, self.action_in_proj.weight))
         time_emb = create_sinusoidal_pos_embedding(
             time,
             self.expert_hidden_size,
@@ -719,21 +1214,43 @@ class SmolExpertActionDecoder(nn.Module):
         hidden = self.action_time_mlp_out(action_time)
         action_length = hidden.shape[1]
         batch_size = hidden.shape[0]
+        use_triton_flash = hidden.is_cuda and os.environ.get("LEROBOT_TRITON_FLASH_ATTN", "1") != "0"
+        use_triton_norm = hidden.is_cuda and os.environ.get("LEROBOT_TRITON_KERNELS", "1") != "0"
+        pending_mlp: Tensor | None = None
         for layer_index, layer in enumerate(self.expert.layers):
             if cached_prefix:
                 prefix_key = prefix.keys[layer_index]
                 prefix_value = prefix.values[layer_index]
-            # The SmolVLA action heads are checkpointed in float32 while the
-            # transformer is bfloat16. Autocast reconciles this during training,
-            # but validation/sampling runs without autocast; make each expert
-            # submodule boundary explicit instead of relying on ambient autocast.
-            normalized = layer.input_layernorm(hidden.to(dtype=layer.input_layernorm.weight.dtype))
-            query = layer.self_attn.q_proj(normalized.to(dtype=layer.self_attn.q_proj.weight.dtype))
+            # Fuse previous layer's MLP residual add with this layer's input_layernorm
+            in_ln = layer.input_layernorm
+            if (
+                pending_mlp is not None
+                and use_triton_norm
+                and hasattr(in_ln, "weight")
+                and hasattr(in_ln, "variance_epsilon")
+            ):
+                normalized, hidden = triton_fused_add_rms_norm(
+                    pending_mlp, hidden, in_ln.weight, float(in_ln.variance_epsilon)
+                )
+                pending_mlp = None
+            else:
+                if pending_mlp is not None:
+                    hidden = hidden + pending_mlp
+                    pending_mlp = None
+                normalized = in_ln(hidden.to(dtype=in_ln.weight.dtype))
+            query = layer.self_attn.q_proj(
+                self._match_linear_dtype(normalized, layer.self_attn.q_proj.weight)
+            )
             query = query.reshape(batch_size, action_length, self.num_attention_heads, self.head_dim)
-            if self.self_attn_every_n_layers > 0 and layer_index % self.self_attn_every_n_layers == 0:
-                action_key = layer.self_attn.k_proj(normalized.to(dtype=layer.self_attn.k_proj.weight.dtype))
+            is_self_attn = (
+                self.self_attn_every_n_layers > 0 and layer_index % self.self_attn_every_n_layers == 0
+            )
+            if is_self_attn:
+                action_key = layer.self_attn.k_proj(
+                    self._match_linear_dtype(normalized, layer.self_attn.k_proj.weight)
+                )
                 action_value = layer.self_attn.v_proj(
-                    normalized.to(dtype=layer.self_attn.v_proj.weight.dtype)
+                    self._match_linear_dtype(normalized, layer.self_attn.v_proj.weight)
                 )
                 action_key = action_key.reshape(
                     batch_size, action_length, self.num_key_value_heads, self.head_dim
@@ -744,53 +1261,81 @@ class SmolExpertActionDecoder(nn.Module):
                 prefix_length = prefix_key.shape[1]
                 key = torch.cat([prefix_key, action_key], dim=1)
                 value = torch.cat([prefix_value, action_value], dim=1)
-                action_causal_mask = torch.cat(
-                    [
-                        torch.ones(action_length, prefix_length, dtype=torch.bool, device=hidden.device),
-                        torch.tril(
-                            torch.ones(action_length, action_length, dtype=torch.bool, device=hidden.device)
-                        ),
-                    ],
-                    dim=1,
-                )[None].expand(batch_size, -1, -1)
-                query_positions = torch.arange(
-                    prefix_key.shape[1],
-                    prefix_key.shape[1] + action_length,
-                    device=hidden.device,
-                    dtype=torch.long,
-                )[None].expand(batch_size, -1)
+                causal_base, self_pos_base, _ = self._get_cached_causal_and_positions(
+                    prefix_length, action_length, hidden.device
+                )
+                action_causal_mask = None if use_triton_flash else causal_base.expand(batch_size, -1, -1)
+                query_positions = self_pos_base.expand(batch_size, -1)
             else:
                 if cached_prefix:
                     key, value = prefix_key, prefix_value
                 else:
                     key_input = prefix_key.reshape(batch_size, prefix_key.shape[1], self.kv_dim)
                     value_input = prefix_value.reshape(batch_size, prefix_value.shape[1], self.kv_dim)
-                    key = layer.self_attn.k_proj(key_input.to(dtype=layer.self_attn.k_proj.weight.dtype))
-                    value = layer.self_attn.v_proj(value_input.to(dtype=layer.self_attn.v_proj.weight.dtype))
+                    key = layer.self_attn.k_proj(
+                        self._match_linear_dtype(key_input, layer.self_attn.k_proj.weight)
+                    )
+                    value = layer.self_attn.v_proj(
+                        self._match_linear_dtype(value_input, layer.self_attn.v_proj.weight)
+                    )
                     key = key.reshape(
                         batch_size, prefix_key.shape[1], self.num_key_value_heads, self.head_dim
                     )
                     value = value.reshape(
                         batch_size, prefix_key.shape[1], self.num_key_value_heads, self.head_dim
                     )
-                query_positions = torch.arange(action_length, device=hidden.device, dtype=torch.long)[
-                    None
-                ].expand(batch_size, -1)
+                _, _, cross_pos_base = self._get_cached_causal_and_positions(
+                    prefix_key.shape[1], action_length, hidden.device
+                )
+                query_positions = cross_pos_base.expand(batch_size, -1)
                 action_causal_mask = None
             query = apply_rope(query, query_positions, max_wavelength=self.rope_theta)
-            attention_output = self._attention(query, key, value, action_causal_mask)
-            hidden = hidden + layer.self_attn.o_proj(
-                attention_output.to(dtype=layer.self_attn.o_proj.weight.dtype)
+            if use_triton_flash:
+                attention_output = triton_prefix_causal_flash_attn(
+                    query, key, value, prefix_len=(prefix_length if is_self_attn else -1)
+                ).reshape(batch_size, action_length, -1)
+            else:
+                attention_output = self._attention(query, key, value, action_causal_mask)
+            if cached_prefix and prefix.pose_keys is not None and prefix.pose_values is not None:
+                pose_attn_out = self._attention(
+                    query,
+                    prefix.pose_keys[layer_index],
+                    prefix.pose_values[layer_index],
+                    mask=None,
+                )
+                attention_output = attention_output + pose_attn_out
+            attn_proj = layer.self_attn.o_proj(
+                self._match_linear_dtype(attention_output, layer.self_attn.o_proj.weight)
             )
-            residual = hidden
-            hidden = layer.post_attention_layernorm(
-                hidden.to(dtype=layer.post_attention_layernorm.weight.dtype)
+            post_ln = layer.post_attention_layernorm
+            if use_triton_norm and hasattr(post_ln, "weight") and hasattr(post_ln, "variance_epsilon"):
+                mlp_in, hidden = triton_fused_add_rms_norm(
+                    attn_proj, hidden, post_ln.weight, float(post_ln.variance_epsilon)
+                )
+            else:
+                hidden = hidden + attn_proj
+                mlp_in = post_ln(hidden.to(dtype=post_ln.weight.dtype))
+            if torch.is_autocast_enabled(mlp_in.device.type):
+                pending_mlp = layer.mlp(mlp_in)
+            else:
+                mlp_dtype = next(layer.mlp.parameters()).dtype
+                pending_mlp = layer.mlp(mlp_in.to(dtype=mlp_dtype))
+
+        final_ln = self.expert.norm
+        if (
+            pending_mlp is not None
+            and use_triton_norm
+            and hasattr(final_ln, "weight")
+            and hasattr(final_ln, "variance_epsilon")
+        ):
+            hidden, _ = triton_fused_add_rms_norm(
+                pending_mlp, hidden, final_ln.weight, float(final_ln.variance_epsilon)
             )
-            mlp_dtype = next(layer.mlp.parameters()).dtype
-            hidden = layer.mlp(hidden.to(dtype=mlp_dtype))
-            hidden = hidden + residual
-        hidden = self.expert.norm(hidden)
-        return self.action_out_proj(hidden.to(dtype=self.action_out_proj.weight.dtype))
+        else:
+            if pending_mlp is not None:
+                hidden = hidden + pending_mlp
+            hidden = final_ln(hidden)
+        return self.action_out_proj(self._match_linear_dtype(hidden, self.action_out_proj.weight))
 
     def flow_matching_loss(
         self,
@@ -804,8 +1349,17 @@ class SmolExpertActionDecoder(nn.Module):
         action_is_pad: Tensor | None = None,
         obs_dropout: float = 0.0,
         sample_weight: Tensor | None = None,
+        num_flow_timesteps: int = 1,
+        history_poses: Tensor | None = None,
+        history_rel_times: Tensor | None = None,
     ) -> Tensor:
-        """Compute SmolVLA's mean/std-normalized flow-matching loss."""
+        """Compute SmolVLA's mean/std-normalized flow-matching loss.
+
+        When ``num_flow_timesteps > 1`` (e.g. ``K=4`` or ``8``), pre-projects the prefix
+        and all cross-attention K/V projections once with autograd enabled, broadcasts
+        them across ``K`` stratified ``Beta(1.5, 1.0)`` timesteps per sample, and evaluates
+        ``_vector_field`` on ``[B*K, H, A]`` in a single batched pass.
+        """
         if action.shape[-2:] != (ACTION_HORIZON, self.action_dim):
             raise ValueError(
                 f"action must have shape [B, {ACTION_HORIZON}, {self.action_dim}], got {tuple(action.shape)}"
@@ -816,48 +1370,151 @@ class SmolExpertActionDecoder(nn.Module):
             raise ValueError("action_is_pad must have shape [B, 30] and boolean dtype")
         if not 0.0 <= float(obs_dropout) <= 1.0 or float(obs_dropout) != 0.0:
             raise ValueError("SmolExpertActionDecoder does not support nonzero observation dropout")
+        k_steps = int(num_flow_timesteps)
+        if k_steps < 1:
+            raise ValueError(f"num_flow_timesteps must be >= 1, got {num_flow_timesteps}")
+
         batch_size = action.shape[0]
         action_normalized = self.normalizer.normalize_action(action)
         action_normalized = self._pad_action_or_state(action_normalized, self.max_action_dim)
+
+        use_pose_history = self.history_pose_proj is not None and history_poses is not None
+        if k_steps == 1:
+            eff_batch = batch_size
+            action_eff = action_normalized
+            action_is_pad_eff = action_is_pad
+            sample_weight_eff = sample_weight
+            if (self.use_visual_attn_res and context.ndim == 4) or use_pose_history:
+                prefix_for_vf: tuple[Tensor, Tensor] | SmolExpertPrefixKVCache = self._build_prefix_kv(
+                    state,
+                    context,
+                    history_poses=history_poses,
+                    history_rel_times=history_rel_times,
+                )
+            else:
+                prefix_for_vf = self._prepare_prefix(state, context)
+            if t is None:
+                t = sample_time_beta(
+                    batch_size,
+                    action.device,
+                    alpha=1.5,
+                    beta=1.0,
+                    scale=0.999,
+                    offset=0.001,
+                    generator=generator,
+                )
+            if t.shape != (batch_size,):
+                raise ValueError("t must have shape [B]")
+        else:
+            eff_batch = batch_size * k_steps
+            action_eff = action_normalized.repeat_interleave(k_steps, dim=0)
+            action_is_pad_eff = (
+                action_is_pad.repeat_interleave(k_steps, dim=0) if action_is_pad is not None else None
+            )
+            sample_weight_eff = (
+                sample_weight.repeat_interleave(k_steps, dim=0) if sample_weight is not None else None
+            )
+            prefix_kv = self._build_prefix_kv(
+                state,
+                context,
+                history_poses=history_poses,
+                history_rel_times=history_rel_times,
+            )
+            memo_k: dict[int, Tensor] = {}
+            memo_v: dict[int, Tensor] = {}
+            rep_keys: list[Tensor] = []
+            rep_vals: list[Tensor] = []
+            for k_t, v_t in zip(prefix_kv.keys, prefix_kv.values, strict=True):
+                kid = id(k_t)
+                if kid not in memo_k:
+                    memo_k[kid] = k_t.repeat_interleave(k_steps, dim=0)
+                vid = id(v_t)
+                if vid not in memo_v:
+                    memo_v[vid] = v_t.repeat_interleave(k_steps, dim=0)
+                rep_keys.append(memo_k[kid])
+                rep_vals.append(memo_v[vid])
+            rep_pose_keys: tuple[Tensor, ...] | None = None
+            rep_pose_vals: tuple[Tensor, ...] | None = None
+            if prefix_kv.pose_keys is not None and prefix_kv.pose_values is not None:
+                memo_pk: dict[int, Tensor] = {}
+                memo_pv: dict[int, Tensor] = {}
+                pk_list: list[Tensor] = []
+                pv_list: list[Tensor] = []
+                for pk_t, pv_t in zip(prefix_kv.pose_keys, prefix_kv.pose_values, strict=True):
+                    pkid = id(pk_t)
+                    if pkid not in memo_pk:
+                        memo_pk[pkid] = pk_t.repeat_interleave(k_steps, dim=0)
+                    pvid = id(pv_t)
+                    if pvid not in memo_pv:
+                        memo_pv[pvid] = pv_t.repeat_interleave(k_steps, dim=0)
+                    pk_list.append(memo_pk[pkid])
+                    pv_list.append(memo_pv[pvid])
+                rep_pose_keys = tuple(pk_list)
+                rep_pose_vals = tuple(pv_list)
+            prefix_for_vf = SmolExpertPrefixKVCache(
+                tuple(rep_keys),
+                tuple(rep_vals),
+                pose_keys=rep_pose_keys,
+                pose_values=rep_pose_vals,
+            )
+            if t is None:
+                strata = torch.arange(k_steps, device=action.device, dtype=torch.float32)[None, :]
+                u = (
+                    strata
+                    + torch.rand(
+                        (batch_size, k_steps),
+                        device=action.device,
+                        dtype=torch.float32,
+                        generator=generator,
+                    )
+                ) / float(k_steps)
+                t = u.pow(2.0 / 3.0).mul_(0.999).add_(0.001).reshape(eff_batch)
+            else:
+                if t.shape == (batch_size, k_steps):
+                    t = t.reshape(eff_batch)
+                if t.shape != (eff_batch,):
+                    raise ValueError(f"t must have shape [{eff_batch}] or [{batch_size}, {k_steps}]")
+
         if epsilon is None:
             epsilon = torch.randn(
-                action_normalized.shape,
+                action_eff.shape,
                 device=action.device,
-                dtype=action_normalized.dtype,
+                dtype=action_eff.dtype,
                 generator=generator,
             )
-        elif epsilon.shape[-2:] == (ACTION_HORIZON, self.action_dim):
+        elif epsilon.shape[-2:] == (ACTION_HORIZON, self.action_dim) and epsilon.shape[0] == eff_batch:
             epsilon = self._pad_action_or_state(epsilon, self.max_action_dim)
-        elif epsilon.shape != action_normalized.shape:
+        elif epsilon.shape != action_eff.shape:
             raise ValueError(
-                f"epsilon must have shape [B, {ACTION_HORIZON}, {self.action_dim}] or [B, {ACTION_HORIZON}, {self.max_action_dim}]"
+                f"epsilon must have shape [{eff_batch}, {ACTION_HORIZON}, {self.action_dim}] or "
+                f"[{eff_batch}, {ACTION_HORIZON}, {self.max_action_dim}]"
             )
-        if t is None:
-            t = sample_time_beta(batch_size, action.device, alpha=1.5, beta=1.0, scale=0.999, offset=0.001)
-        if t.shape != (batch_size,):
-            raise ValueError("t must have shape [B]")
+
         t = t.to(device=action.device, dtype=torch.float32)
-        x_t = (1.0 - t[:, None, None]) * action_normalized + t[:, None, None] * epsilon
-        target = epsilon - action_normalized
-        prediction = self._vector_field(
-            self._prepare_prefix(state, context),
-            x_t,
-            t,
-        )
+        x_t = (1.0 - t[:, None, None]) * action_eff + t[:, None, None] * epsilon
+        target = epsilon - action_eff
+        prediction = self._vector_field(prefix_for_vf, x_t, t)
+        if (
+            sample_weight_eff is not None
+            and action_is_pad_eff is None
+            and prediction.is_cuda
+            and os.environ.get("LEROBOT_TRITON_KERNELS", "1") != "0"
+        ):
+            return triton_weighted_flow_mse(prediction, target, sample_weight_eff)
         squared_error = (prediction.float() - target.float()).square()
-        if sample_weight is not None:
-            w = sample_weight.to(device=squared_error.device, dtype=squared_error.dtype).view(-1, 1, 1)
-            if action_is_pad is None:
+        if sample_weight_eff is not None:
+            w = sample_weight_eff.to(device=squared_error.device, dtype=squared_error.dtype).view(-1, 1, 1)
+            if action_is_pad_eff is None:
                 return (squared_error * w).sum() / torch.clamp(
                     w.sum() * ACTION_HORIZON * self.max_action_dim, min=1.0
                 )
-            valid = (~action_is_pad).to(dtype=squared_error.dtype).unsqueeze(-1)
+            valid = (~action_is_pad_eff).to(dtype=squared_error.dtype).unsqueeze(-1)
             weighted_valid = valid * w
             valid_count = torch.clamp(weighted_valid.sum() * self.max_action_dim, min=1.0)
             return (squared_error * weighted_valid).sum() / valid_count
-        if action_is_pad is None:
+        if action_is_pad_eff is None:
             return squared_error.mean()
-        valid = (~action_is_pad).to(dtype=squared_error.dtype).unsqueeze(-1)
+        valid = (~action_is_pad_eff).to(dtype=squared_error.dtype).unsqueeze(-1)
         valid_count = torch.clamp(valid.sum() * self.max_action_dim, min=1.0)
         return (squared_error * valid).sum() / valid_count
 
@@ -880,6 +1537,8 @@ class SmolExpertActionDecoder(nn.Module):
         num_steps: int,
     ) -> bool:
         if self._cuda_graph_disabled or not torch.cuda.is_available():
+            return False
+        if isinstance(prefix, SmolExpertPrefixKVCache) and prefix.pose_keys is not None:
             return False
         if (
             not cuda_graph_shape_eligible(
@@ -939,6 +1598,8 @@ class SmolExpertActionDecoder(nn.Module):
         inference_delay: int | None = None,
         prev_chunk_left_over: Tensor | None = None,
         execution_horizon: int | None = None,
+        history_poses: Tensor | None = None,
+        history_rel_times: Tensor | None = None,
     ) -> Tensor:
         """Sample a 30x6 raw action chunk.
 
@@ -964,12 +1625,18 @@ class SmolExpertActionDecoder(nn.Module):
         if prefix_kv_cache is not None and not use_prefix_kv_cache:
             raise ValueError("prefix_kv_cache cannot be supplied when use_prefix_kv_cache=False")
         state_raw = state[:, -1, :] if state.ndim == 3 else state
+        use_pose_history = self.history_pose_proj is not None and history_poses is not None
         if prefix_kv_cache is not None:
             prefix = prefix_kv_cache
-        elif use_prefix_kv_cache:
+        elif use_prefix_kv_cache or (self.use_visual_attn_res and context.ndim == 4) or use_pose_history:
             # Keep the cache local to this inference call so a subsequent
             # observation/context batch always prepares a fresh prefix.
-            prefix = self.prepare_prefix_kv(state_raw, context)
+            prefix = self.prepare_prefix_kv(
+                state_raw,
+                context,
+                history_poses=history_poses,
+                history_rel_times=history_rel_times,
+            )
         else:
             prefix = self._prepare_prefix(state_raw, context)
 

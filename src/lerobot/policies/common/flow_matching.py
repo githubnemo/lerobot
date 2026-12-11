@@ -110,6 +110,7 @@ def sample_beta(
     *,
     dtype: torch.dtype | None = None,
     sampler: BetaSampler | None = None,
+    generator: torch.Generator | None = None,
 ) -> Tensor:  # see openpi
     """Draw raw ``Beta(alpha, beta)`` samples of shape ``(bsize,)``.
 
@@ -117,21 +118,41 @@ def sample_beta(
     scale, clamp) apply it themselves: the order of those operations relative to the dtype
     cast is policy-specific and numerically load-bearing, so it cannot be folded in here.
 
+    For the hot ``beta == 1.0`` (e.g. ``Beta(1.5, 1.0)``) and ``alpha == 1.0`` cases on
+    non-CPU devices, under ``torch.compile``, or when an explicit ``generator`` is provided,
+    this uses the exact closed-form inverse CDF directly on ``device`` with zero CPU
+    fallback, zero H2D transfer, and zero ``torch.compile`` graph breaks.
+
     Args:
-        device: Device the sample is moved to.
+        device: Device the sample is placed on / moved to.
         dtype: Cast applied together with the device move. ``None`` (default) keeps the
             sampler's float32, the openpi convention. Pass the action dtype to reproduce a
             ``.to(device, dtype=...)`` that precedes the caller's own transform (groot).
         sampler: Optional hook replacing the CPU distribution, for callers that must
             preserve a different RNG stream (see ``device_beta_sampler``).
+        generator: Optional RNG generator used by the exact inverse-CDF path.
     """
+    target_device = torch.device(device)
     if sampler is not None:
         raw = sampler(alpha, beta, bsize)
-    else:
-        raw = _beta_distribution(alpha, beta).sample((bsize,))
+        if dtype is None:
+            return raw.to(target_device)
+        return raw.to(target_device, dtype=dtype)
+
+    use_inverse_cdf = target_device.type != "cpu" or generator is not None or torch.compiler.is_compiling()
+    if use_inverse_cdf and beta == 1.0 and alpha > 0.0:
+        u = torch.rand((bsize,), device=target_device, dtype=torch.float32, generator=generator)
+        raw = u.pow(1.0 / alpha)
+        return raw if dtype is None else raw.to(dtype=dtype)
+    if use_inverse_cdf and alpha == 1.0 and beta > 0.0:
+        u = torch.rand((bsize,), device=target_device, dtype=torch.float32, generator=generator)
+        raw = 1.0 - u.pow(1.0 / beta)
+        return raw if dtype is None else raw.to(dtype=dtype)
+
+    raw = _beta_distribution(alpha, beta).sample((bsize,))
     if dtype is None:
-        return raw.to(device)
-    return raw.to(device, dtype=dtype)
+        return raw.to(target_device)
+    return raw.to(target_device, dtype=dtype)
 
 
 def sample_noise(
@@ -172,6 +193,7 @@ def sample_time_beta(
     beta: float,
     scale: float = 1.0,
     offset: float = 0.0,
+    generator: torch.Generator | None = None,
 ) -> Tensor:
     """Beta-distributed flow-matching timesteps: ``Beta(alpha, beta) * scale + offset``.
 
@@ -180,9 +202,12 @@ def sample_time_beta(
     are the pi-family recipe, which pi0/pi05/smolvla/eo1 pass in from their configs; they
     are not a default of this helper.
     """
-    time_beta = sample_beta(alpha, beta, bsize, device)
+    time_beta = sample_beta(alpha, beta, bsize, device, generator=generator)
     time = time_beta * scale + offset
-    return time.to(dtype=torch.float32, device=device)
+    target_device = torch.device(device)
+    if time.dtype != torch.float32 or time.device != target_device:
+        time = time.to(dtype=torch.float32, device=target_device)
+    return time
 
 
 def make_flow_matching_inputs(
