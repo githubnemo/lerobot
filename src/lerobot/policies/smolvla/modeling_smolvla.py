@@ -58,7 +58,9 @@ import logging
 import math
 import os
 import sys
+import time
 from collections import deque
+from pathlib import Path
 from typing import Any, Unpack
 
 import torch
@@ -263,17 +265,126 @@ class SmolVLAPolicy(PreTrainedPolicy):
         self.config = config
         self.init_rtc_processor()
         self.model = VLAFlowMatching(config, rtc_processor=self.rtc_processor)
+        self._checkpoint_dir: Path | None = None
+        self._state_pos6_stats_loaded: bool = False
+        self._state_pos6_mean: Tensor | None = None
+        self._state_pos6_std: Tensor | None = None
         if torch.cuda.is_available() and os.environ.get("LEROBOT_TRITON_KERNELS", "1") != "0":
             from lerobot.policies.vam.triton_kernels import patch_model_with_triton_kernels
 
             patch_model_with_triton_kernels(self.model.vlm_with_expert, patch_mlp=False)
         self.reset()
 
+    @classmethod
+    def from_pretrained(cls, pretrained_name_or_path: str | Path, *args: Any, **kwargs: Any):
+        policy = super().from_pretrained(pretrained_name_or_path, *args, **kwargs)
+        p = Path(pretrained_name_or_path)
+        if p.is_dir():
+            policy._checkpoint_dir = p
+        return policy
+
     def reset(self):
         """This should be called whenever the environment is reset."""
         self._queues = {
             ACTION: deque(maxlen=self.config.n_action_steps),
         }
+        self._timed_obs_history: deque[tuple[float, dict[str, Tensor], Tensor | None]] = deque(maxlen=512)
+
+    def _resolve_state_pos6_stats(self) -> tuple[Tensor | None, Tensor | None]:
+        """Lazily load 6-D physical state mean/std (for unnormalizing live pose history)."""
+        if self._state_pos6_stats_loaded:
+            return self._state_pos6_mean, self._state_pos6_std
+        self._state_pos6_stats_loaded = True
+        if self._checkpoint_dir is not None:
+            norm_st = self._checkpoint_dir / "policy_preprocessor_step_5_normalizer_processor.safetensors"
+            if norm_st.is_file():
+                try:
+                    from safetensors.torch import load_file
+
+                    sd = load_file(str(norm_st), device="cpu")
+                    m_key = f"{OBS_STATE}.mean"
+                    s_key = f"{OBS_STATE}.std"
+                    if m_key in sd and s_key in sd and sd[m_key].numel() >= 6:
+                        self._state_pos6_mean = sd[m_key].float()[:6].contiguous()
+                        self._state_pos6_std = sd[s_key].float()[:6].contiguous()
+                        return self._state_pos6_mean, self._state_pos6_std
+                except Exception:
+                    pass
+        if (
+            getattr(self.config, "state_pos_mean", None) is not None
+            and getattr(self.config, "state_pos_std", None) is not None
+        ):
+            m5 = torch.tensor(self.config.state_pos_mean, dtype=torch.float32)[:5]
+            s5 = torch.tensor(self.config.state_pos_std, dtype=torch.float32)[:5]
+            self._state_pos6_mean = torch.cat([m5, torch.zeros(1, dtype=torch.float32)])
+            self._state_pos6_std = torch.cat([s5, torch.ones(1, dtype=torch.float32)])
+        return self._state_pos6_mean, self._state_pos6_std
+
+    def _effective_history_spec(self) -> tuple[int, list[float]]:
+        cfg_offsets = getattr(self.config, "history_offsets", None)
+        if cfg_offsets is not None and len(cfg_offsets) > 0:
+            return len(cfg_offsets), [float(o) / 30.0 for o in cfg_offsets]
+        n_hist = max(1, int(getattr(self.config, "history_size", 1)))
+        stride = max(1, int(getattr(self.config, "history_stride", 15)))
+        return n_hist, [-float((n_hist - 1 - k) * stride) / 30.0 for k in range(n_hist)]
+
+    def _update_timed_obs_history(
+        self, batch: dict[str, Tensor], *, update_only: bool = False, push_current: bool = True
+    ) -> dict[str, Tensor]:
+        """Maintain a wall-clock frame + physical-pose ring buffer for multi-frame live rollouts."""
+        expected_hist, rel_secs = self._effective_history_spec()
+        if expected_hist <= 1:
+            return batch
+        img_keys = [k for k in self.config.image_features if k in batch]
+        if not img_keys:
+            return batch
+        # Respect caller-supplied multi-frame history (e.g. offline eval / batched calls).
+        if any(f"{k}.history" in batch or batch[k].ndim == 5 for k in img_keys):
+            return batch
+        if batch[img_keys[0]].ndim != 4 or int(batch[img_keys[0]].shape[0]) != 1:
+            return batch
+
+        now_s = time.monotonic()
+        if push_current or not self._timed_obs_history:
+            frames_cpu = {k: batch[k].detach().to(device="cpu") for k in img_keys}
+            phys_pose6_cpu: Tensor | None = None
+            if OBS_STATE in batch and isinstance(batch[OBS_STATE], Tensor):
+                st_cur = batch[OBS_STATE].detach().to(device="cpu", dtype=torch.float32)
+                if st_cur.ndim == 3:
+                    st_cur = st_cur[:, -1, :]
+                elif st_cur.ndim == 1:
+                    st_cur = st_cur.unsqueeze(0)
+                p6 = st_cur[:, :6] if st_cur.shape[-1] >= 6 else F.pad(st_cur, (0, 6 - st_cur.shape[-1]))
+                m6, s6 = self._resolve_state_pos6_stats()
+                if m6 is not None and s6 is not None:
+                    p6 = p6 * (s6.view(1, 6) + 1e-8) + m6.view(1, 6)
+                phys_pose6_cpu = p6.contiguous()
+            self._timed_obs_history.append((now_s, frames_cpu, phys_pose6_cpu))
+            max_span = max((abs(r) for r in rel_secs), default=1.0)
+            max_age = max(6.0, max_span * 2.0 + 1.0)
+            while len(self._timed_obs_history) > expected_hist and (
+                now_s - self._timed_obs_history[0][0] > max_age
+            ):
+                self._timed_obs_history.popleft()
+        if update_only:
+            return batch
+
+        buf = list(self._timed_obs_history)
+        ref_t = buf[-1][0]
+        dev = batch[img_keys[0]].device
+        selected_items = [min(buf, key=lambda item: abs(item[0] - (ref_t + rel_s))) for rel_s in rel_secs]
+        out_batch = dict(batch)
+        for k in img_keys:
+            out_batch[f"{k}.history"] = torch.stack([it[1][k] for it in selected_items], dim=1).to(device=dev)
+        if f"{OBS_STATE}.history" not in out_batch and all(it[2] is not None for it in selected_items):
+            out_batch[f"{OBS_STATE}.history"] = torch.stack(
+                [it[2] for it in selected_items], dim=1
+            ).to(device=dev)
+        if "observation.history_rel_times" not in out_batch:
+            out_batch["observation.history_rel_times"] = torch.tensor(
+                rel_secs, device=dev, dtype=torch.float32
+            )
+        return out_batch
 
     def init_rtc_processor(self):
         """Initialize RTC processor if RTC is enabled in config."""
@@ -299,6 +410,7 @@ class SmolVLAPolicy(PreTrainedPolicy):
         batch: dict[str, Tensor],
         *,
         noise: Tensor | None = None,
+        _history_already_pushed: bool = False,
         **kwargs: Unpack[RTCActionSelectKwargs],
     ) -> Tensor:
         # TODO: Check if this for loop is needed.
@@ -310,6 +422,9 @@ class SmolVLAPolicy(PreTrainedPolicy):
             if k in self._queues and k != ACTION:
                 batch[k] = torch.stack(list(self._queues[k]), dim=1)
 
+        batch = self._update_timed_obs_history(
+            batch, update_only=False, push_current=not _history_already_pushed
+        )
         images, img_masks = self.prepare_images(batch)
         state = self.prepare_state(batch)
         lang_tokens = batch[f"{OBS_LANGUAGE_TOKENS}"]
@@ -413,9 +528,10 @@ class SmolVLAPolicy(PreTrainedPolicy):
         self.eval()
         batch = self._prepare_batch(batch)
         self._queues = populate_queues(self._queues, batch, exclude_keys=[ACTION])
+        self._update_timed_obs_history(batch, update_only=True, push_current=True)
 
         if self._check_get_actions_condition():
-            actions = self._get_action_chunk(batch, noise=noise)
+            actions = self._get_action_chunk(batch, noise=noise, _history_already_pushed=True)
 
             # `self.predict_action_chunk` returns a (batch_size, n_action_steps, action_dim) tensor, but the queue
             # effectively has shape (n_action_steps, batch_size, *), hence the transpose.
@@ -553,7 +669,12 @@ class SmolVLAPolicy(PreTrainedPolicy):
         """
         images = []
         img_masks = []
-        expected_hist = max(1, int(getattr(self.config, "history_size", 1)))
+        cfg_offsets = getattr(self.config, "history_offsets", None)
+        expected_hist = (
+            len(cfg_offsets)
+            if (cfg_offsets is not None and len(cfg_offsets) > 0)
+            else max(1, int(getattr(self.config, "history_size", 1)))
+        )
         present_img_keys = [
             key
             for key in self.config.image_features

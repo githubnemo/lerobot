@@ -148,9 +148,24 @@ class VideoVAMPolicy(PreTrainedPolicy):
     ) -> None:
         super().__init__(config)
         self._action_queue: deque[Tensor] = deque()
-        self._frame_history: deque[Tensor] = deque(maxlen=max(1, int(getattr(config, "history_size", 5))))
-        self._timed_frame_history: deque[tuple[float, Tensor]] = deque(maxlen=256)
+        raw_offsets = getattr(config, "history_offsets", None)
+        self._history_offsets: tuple[int, ...] | None = (
+            tuple(int(o) for o in raw_offsets)
+            if isinstance(raw_offsets, (list, tuple)) and len(raw_offsets) > 0
+            else None
+        )
+        eff_hist = len(self._history_offsets) if self._history_offsets is not None else max(1, int(getattr(config, "history_size", 5)))
+        self._frame_history: deque[Tensor] = deque(maxlen=eff_hist)
+        self._timed_frame_history: deque[tuple[float, Tensor, Tensor | None]] = deque(maxlen=512)
         self._last_history_tensor: Tensor | None = None
+        self._last_history_poses: Tensor | None = None
+        self._use_visual_attn_res: bool = bool(getattr(config, "use_visual_attn_res", False))
+        raw_taps = getattr(config, "backbone_tap_layers", None)
+        self._backbone_tap_layers: tuple[int, ...] | None = (
+            tuple(int(x) for x in raw_taps)
+            if isinstance(raw_taps, (list, tuple)) and len(raw_taps) > 0
+            else None
+        )
         self._auto_frame_index: int = 0
         self.rtc_processor: RTCProcessor | None = None
         self._closed = False
@@ -186,6 +201,13 @@ class VideoVAMPolicy(PreTrainedPolicy):
                 "hyperparameters": {"vlm_config": "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"},
                 "action_semantics": {"euler_steps": manifest_steps},
             }
+        if (run_dir / "visual_attnres_meta.json").is_file():
+            vis_meta = _read_json(run_dir / "visual_attnres_meta.json")
+            if vis_meta.get("use_visual_attn_res", False):
+                self._use_visual_attn_res = True
+            meta_taps = vis_meta.get("backbone_tap_layers")
+            if isinstance(meta_taps, list) and len(meta_taps) > 0:
+                self._backbone_tap_layers = tuple(int(x) for x in meta_taps)
         normalizer = _load_normalizer(run_dir, metadata)
         if config.backend in ("cosmos", "cosmos3_edge"):
             input_channels = 2048
@@ -258,10 +280,13 @@ class VideoVAMPolicy(PreTrainedPolicy):
 
     def _validate_checkpoint_contract(self, metadata: dict[str, Any]) -> None:
         semantics = metadata.get("action_semantics", {})
-        expected = {"action_dim": 6, "horizon": 30, "internal_action_dim": 32, "euler_steps": 10}
+        expected = {"action_dim": 6, "horizon": 30, "internal_action_dim": 32}
         for key, value in expected.items():
             if semantics.get(key) != value:
                 raise ValueError(f"checkpoint action_semantics.{key} must be {value}")
+        euler_steps = semantics.get("euler_steps")
+        if not isinstance(euler_steps, int) or euler_steps < 1:
+            raise ValueError(f"checkpoint action_semantics.euler_steps must be a positive int, got {euler_steps!r}")
         injection = metadata.get("injection", {})
         if self.config.backend == "cosmos":
             allowed_artifacts = {
@@ -366,6 +391,14 @@ class VideoVAMPolicy(PreTrainedPolicy):
             else:
                 backbone_name, default_layer = "cosmos3-edge", 20
             tap_layer = int(getattr(self.config, "cosmos3_layer", None) or default_layer)
+            if (
+                self._use_visual_attn_res
+                and self._backbone_tap_layers is not None
+                and len(self._backbone_tap_layers) > 1
+            ):
+                hidden_layers = self._backbone_tap_layers
+            else:
+                hidden_layers = (tap_layer,)
             quant_mode = getattr(self.config, "cosmos3_quantization", None)
             if quant_mode == "none":
                 quant_mode = None
@@ -375,7 +408,7 @@ class VideoVAMPolicy(PreTrainedPolicy):
                     checkpoint_path=_resolve_cosmos3_checkpoint_path(
                         self.config.cosmos3_checkpoint, backend=self.config.backend
                     ),
-                    hidden_layers=(tap_layer,),
+                    hidden_layers=hidden_layers,
                     device=str(self.config.device),
                     dtype="bfloat16",
                     fps=float(getattr(self.config, "cosmos3_fps", 10.0)),
@@ -453,7 +486,6 @@ class VideoVAMPolicy(PreTrainedPolicy):
             raise ValueError("Video-VAM hardware rollout supports batch size one only")
         if self.config.backend in ("cosmos3_edge", "cosmos3_nano", "cosmos3_super"):
             extraction = self.extractor.extract(rgb_frames=images)
-            context = extraction.features
             expected_ch = (
                 5120
                 if self.config.backend == "cosmos3_super"
@@ -462,7 +494,25 @@ class VideoVAMPolicy(PreTrainedPolicy):
             hist_t = int(images.shape[2])
             expected_t_lat = 1 if hist_t <= 1 else (1 + (hist_t - 1 + 3) // 4)
             expected_hw = (int(images.shape[3]) // 32) * (int(images.shape[4]) // 32)
-            expected = (1, expected_t_lat * expected_hw, expected_ch)
+            if (
+                self._use_visual_attn_res
+                and self._backbone_tap_layers is not None
+                and len(self._backbone_tap_layers) > 1
+                and getattr(self.decoder, "use_visual_attn_res", False)
+            ):
+                context = torch.stack(
+                    [extraction.features_by_layer[lyr] for lyr in self._backbone_tap_layers],
+                    dim=1,
+                )
+                expected: tuple[int, ...] = (
+                    1,
+                    len(self._backbone_tap_layers),
+                    expected_t_lat * expected_hw,
+                    expected_ch,
+                )
+            else:
+                context = extraction.features
+                expected = (1, expected_t_lat * expected_hw, expected_ch)
         elif self.config.backend == "cosmos":
             prompt = self.prompt_embedding
             if prompt.shape[0] != 1:
@@ -545,29 +595,51 @@ class VideoVAMPolicy(PreTrainedPolicy):
             single_frame = single_frame.permute(2, 0, 1).unsqueeze(0)
         elif single_frame.ndim == 3 and single_frame.shape[0] == 3:
             single_frame = single_frame.unsqueeze(0)
-        expected_hist = max(1, int(getattr(self.config, "history_size", 5)))
+        pose_dim = max(0, int(getattr(self.decoder, "history_pose_dim", 0)))
+        state_pose_cpu: Tensor | None = None
+        if pose_dim > 0 and isinstance(batch.get(OBS_STATE), Tensor):
+            st_raw = batch[OBS_STATE].detach().to(device="cpu", dtype=torch.float32)
+            if st_raw.ndim == 1:
+                st_raw = st_raw.unsqueeze(0)
+            state_pose_cpu = st_raw[:, :pose_dim].clone()
+
+        expected_hist = (
+            len(self._history_offsets)
+            if self._history_offsets is not None
+            else max(1, int(getattr(self.config, "history_size", 5)))
+        )
         hist_stride = max(1, int(getattr(self.config, "history_stride", 1)))
-        if hist_stride > 1 and expected_hist > 1:
+        if (self._history_offsets is not None and expected_hist > 1) or (hist_stride > 1 and expected_hist > 1):
             import time
 
             now_s = time.monotonic()
             frame_cpu = single_frame.detach().to(device="cpu")
-            self._timed_frame_history.append((now_s, frame_cpu))
-            # Prune frames older than 2x the required horizon (with a 1s margin)
+            self._timed_frame_history.append((now_s, frame_cpu, state_pose_cpu))
             fps = max(1.0, float(getattr(self.config, "cosmos3_fps", 30.0)))
-            dt = hist_stride / fps
-            max_age = max(5.0, dt * expected_hist * 2.0 + 1.0)
+            if self._history_offsets is not None:
+                rel_secs = [float(o) / fps for o in self._history_offsets]
+                max_span = max(abs(r) for r in rel_secs)
+            else:
+                dt = hist_stride / fps
+                rel_secs = [-float(expected_hist - 1 - k) * dt for k in range(expected_hist)]
+                max_span = dt * expected_hist
+            max_age = max(6.0, max_span * 2.0 + 1.0)
             while len(self._timed_frame_history) > expected_hist and (
                 now_s - self._timed_frame_history[0][0] > max_age
             ):
                 self._timed_frame_history.popleft()
             buf = list(self._timed_frame_history)
-            selected: list[Tensor] = []
-            for k in range(expected_hist - 1, -1, -1):
-                target_t = now_s - k * dt
-                best_f = min(buf, key=lambda item: abs(item[0] - target_t))[1]
-                selected.append(best_f)
-            self._last_history_tensor = torch.stack(selected, dim=2)
+            selected_frames: list[Tensor] = []
+            selected_poses: list[Tensor] = []
+            for rel_s in rel_secs:
+                target_t = now_s + rel_s
+                best_item = min(buf, key=lambda item: abs(item[0] - target_t))
+                selected_frames.append(best_item[1])
+                if best_item[2] is not None:
+                    selected_poses.append(best_item[2])
+            self._last_history_tensor = torch.stack(selected_frames, dim=2)
+            if pose_dim > 0 and len(selected_poses) == expected_hist:
+                self._last_history_poses = torch.stack(selected_poses, dim=1)
             return self._last_history_tensor
         if not self._frame_history:
             for _ in range(expected_hist):
@@ -575,6 +647,8 @@ class VideoVAMPolicy(PreTrainedPolicy):
         else:
             self._frame_history.append(single_frame)
         self._last_history_tensor = torch.stack(list(self._frame_history), dim=2)
+        if pose_dim > 0 and state_pose_cpu is not None:
+            self._last_history_poses = state_pose_cpu.unsqueeze(1).expand(-1, expected_hist, -1).clone()
         return self._last_history_tensor
 
     @torch.no_grad()
@@ -591,7 +665,11 @@ class VideoVAMPolicy(PreTrainedPolicy):
     ) -> Tensor:
         if self._closed:
             raise RuntimeError("VideoVAMPolicy is closed")
-        expected_hist = int(getattr(self.config, "history_size", 5))
+        expected_hist = (
+            len(self._history_offsets)
+            if self._history_offsets is not None
+            else int(getattr(self.config, "history_size", 5))
+        )
         history_key = f"{self.config.camera_key}.history"
         history = batch.get(history_key)
         if not isinstance(history, Tensor) and expected_hist == 1:
@@ -681,6 +759,43 @@ class VideoVAMPolicy(PreTrainedPolicy):
                 best_idx = int(scored["score"].argmax().item())
                 actions = cands_raw[best_idx : best_idx + 1]
         else:
+            history_poses_dev: Tensor | None = None
+            history_rel_times_dev: Tensor | None = None
+            pose_dim = max(0, int(getattr(self.decoder, "history_pose_dim", 0)))
+            if pose_dim > 0:
+                raw_hp = batch.get(f"{OBS_STATE}.history")
+                if isinstance(raw_hp, Tensor):
+                    hp = raw_hp.to(device=self.config.device, dtype=torch.float32)
+                    if hp.ndim == 2:
+                        hp = hp.unsqueeze(0)
+                    history_poses_dev = hp[:, :, :pose_dim]
+                elif self._last_history_poses is not None:
+                    history_poses_dev = self._last_history_poses.to(
+                        device=self.config.device, dtype=torch.float32
+                    )
+                else:
+                    history_poses_dev = (
+                        state_dev[:, :pose_dim].unsqueeze(1).expand(-1, expected_hist, -1).contiguous()
+                    )
+                fps_h = max(1.0, float(getattr(self.config, "cosmos3_fps", 30.0)))
+                if self._history_offsets is not None and len(self._history_offsets) == history_poses_dev.shape[1]:
+                    history_rel_times_dev = torch.tensor(
+                        [float(o) / fps_h for o in self._history_offsets],
+                        device=self.config.device,
+                        dtype=torch.float32,
+                    )
+                else:
+                    st_h = max(1, int(getattr(self.config, "history_stride", 1)))
+                    t_h = history_poses_dev.shape[1]
+                    history_rel_times_dev = torch.tensor(
+                        [-float((t_h - 1 - k) * st_h) / fps_h for k in range(t_h)],
+                        device=self.config.device,
+                        dtype=torch.float32,
+                    )
+            sample_kwargs: dict[str, Any] = {}
+            if history_poses_dev is not None:
+                sample_kwargs["history_poses"] = history_poses_dev
+                sample_kwargs["history_rel_times"] = history_rel_times_dev
             actions = self.decoder.sample_actions(
                 state_dev,
                 context,
@@ -690,6 +805,7 @@ class VideoVAMPolicy(PreTrainedPolicy):
                 inference_delay=inference_delay,
                 prev_chunk_left_over=rtc_leftover,
                 execution_horizon=execution_horizon,
+                **sample_kwargs,
             )
         if use_delta:
             actions = actions.clone()
@@ -716,6 +832,7 @@ class VideoVAMPolicy(PreTrainedPolicy):
         self._frame_history.clear()
         self._timed_frame_history.clear()
         self._last_history_tensor = None
+        self._last_history_poses = None
         self._auto_frame_index = 0
         if self.rtc_processor is not None:
             self.rtc_processor.reset_tracker()

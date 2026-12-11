@@ -72,6 +72,12 @@ class VideoVAMConfig(PreTrainedConfig):
     camera_key: str = "observation.images.front"
     history_size: int = 5
     history_stride: int = 1
+    history_offsets: list[int] | None = None
+    use_history_poses: bool = False
+    history_pose_dim: int = 0
+    history_dropout_prob: float = 0.0
+    use_visual_attn_res: bool = False
+    backbone_tap_layers: list[int] | None = None
     delta_actions: bool = False
     state_dim: int = 6
     state_feature_groups: str = "pos"
